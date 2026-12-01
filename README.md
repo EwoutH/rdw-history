@@ -4,4 +4,4 @@ The full history of the RDW open datasets [Gekentekende voertuigen](https://open
 
 Status: in development. The design is in [docs/design.md](docs/design.md).
 
-The data is published by RDW as open data under CC0.
+The code is MIT licensed (see [LICENSE](LICENSE)). The data is published by RDW as open data under CC0.

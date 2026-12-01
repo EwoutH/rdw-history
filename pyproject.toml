@@ -6,6 +6,8 @@ build-backend = "hatchling.build"
 name = "rdwhist"
 version = "0.0.0"
 description = "History store for the RDW open datasets Gekentekende voertuigen and brandstof"
+license = "MIT"
+license-files = ["LICENSE"]
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
