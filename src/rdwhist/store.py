@@ -27,6 +27,8 @@ from contextlib import contextmanager
 from pathlib import Path
 
 import duckdb
+import pyarrow as pa
+import pyarrow.parquet as pq
 
 from .checks import check
 from .columns import DATASETS, KEYS, OCCURRENCE_ORDER, STORE_KEYS, canonical, column_order
@@ -35,8 +37,13 @@ from .derived import detect, lit, q, rule_sql
 from .readers import Staged, stage, staged_rel
 
 FORMAT = 1
-EVENT_SORT = ("key_id", "col")
+# Events are sorted by column, then key, so that a query on a few columns can skip the row groups of
+# the others; key_id is delta-encoded (measured on the 1% sample: 30-45% smaller than (key_id, col)
+# with DuckDB's dictionary encoding, and 9% of the row groups read for three voertuigen columns).
+EVENT_SORT = ("col", "key_id")
+EVENT_ROW_GROUP = 1_000_000
 ROW_GROUP = 122_880
+EVENT_SCHEMA = pa.schema([("key_id", pa.uint32()), ("col", pa.string()), ("v", pa.string())])
 
 
 def _sql_list(items) -> str:
@@ -211,6 +218,26 @@ class Store:
                      f"ROW_GROUP_SIZE {ROW_GROUP})")
         tmp.replace(out)
 
+    def _write_events(self, query: str, out: Path) -> None:
+        """Write an event table sorted by the event order, in row groups of EVENT_ROW_GROUP rows."""
+        out.parent.mkdir(parents=True, exist_ok=True)
+        self._backup(out)
+        tmp = out.with_name(out.name + ".tmp")
+        order = ", ".join(self.event_sort)
+        reader = self.con.sql(f"SELECT key_id::UINTEGER AS key_id, col, v FROM ({query}) ORDER BY {order}")             .to_arrow_reader(EVENT_ROW_GROUP)
+        with pq.ParquetWriter(tmp, EVENT_SCHEMA, compression="zstd", use_dictionary=["col", "v"],
+                              column_encoding={"key_id": "DELTA_BINARY_PACKED"}) as w:
+            buf, n = [], 0
+            for batch in reader:
+                buf.append(batch.cast(EVENT_SCHEMA))
+                n += batch.num_rows
+                if n >= EVENT_ROW_GROUP:
+                    w.write_table(pa.Table.from_batches(buf), row_group_size=EVENT_ROW_GROUP)
+                    buf, n = [], 0
+            if buf:
+                w.write_table(pa.Table.from_batches(buf), row_group_size=EVENT_ROW_GROUP)
+        tmp.replace(out)
+
     @contextmanager
     def _transaction(self):
         """Restore every store file the block overwrote or created if it fails."""
@@ -375,8 +402,7 @@ class Store:
         else:
             con.sql("CREATE OR REPLACE TEMP TABLE newev AS SELECT NULL::UINTEGER AS key_id, NULL::VARCHAR AS col, "
                     "NULL::VARCHAR AS v, NULL::VARCHAR AS prev WHERE false")
-        order = ", ".join(self.event_sort)
-        self._copy("SELECT key_id, col, v FROM newev", self._events(ds, sid), order)
+        self._write_events("SELECT key_id, col, v FROM newev", self._events(ds, sid))
         line["events"] = con.sql("SELECT count(*) FROM newev").fetchall()[0][0]
 
         # exceptions to the derived-column rules
@@ -409,12 +435,12 @@ class Store:
                 n_del = con.sql("SELECT count(*) FROM hit WHERE had AND vt IS NOT DISTINCT FROM vs").fetchall()[0][0]
                 n_add = con.sql("SELECT count(*) FROM hit WHERE NOT had AND vp IS DISTINCT FROM vs").fetchall()[0][0]
                 if n_del or n_add:
-                    self._copy(f"""
+                    self._write_events(f"""
                         SELECT e.* FROM read_parquet({_path(ep)}) e
                         WHERE NOT EXISTS (SELECT 1 FROM hit h WHERE h.had AND h.vt IS NOT DISTINCT FROM h.vs
                                           AND h.key_id = e.key_id AND h.col = e.col)
                         UNION ALL
-                        SELECT key_id, col, vp AS v FROM hit WHERE NOT had AND vp IS DISTINCT FROM vs""", ep, order)
+                        SELECT key_id, col, vp AS v FROM hit WHERE NOT had AND vp IS DISTINCT FROM vs""", ep)
                     touched.append(tsrc["id"])
                     self._adjust_count(tsrc["id"], n_add - n_del)
                 con.sql("DELETE FROM pending p WHERE EXISTS (SELECT 1 FROM hit h WHERE h.key_id = p.key_id AND h.col = p.col)")
@@ -434,7 +460,7 @@ class Store:
             LEFT JOIN (SELECT key_id FROM {t}) t USING (key_id)""", mp, "key_id")
 
         # latest: apply the changes that are now the last observation of their (key, col)
-        self._update_latest(ds, line, "pending")
+        self._update_latest(ds, line, "pending", t if newest else None, observed)
         tfile.unlink()
         return touched
 
@@ -445,8 +471,10 @@ class Store:
                 s["events"] += delta
         self._write_log(log)
 
-    def _update_latest(self, ds: str, line: dict, upd: str) -> None:
-        """Rewrite latest from the old latest plus `upd` (key_id, col, vs): new last values."""
+    def _update_latest(self, ds: str, line: dict, upd: str, newest: str | None = None,
+                       observed: list[str] | None = None) -> None:
+        """Rewrite latest from the old latest plus the new last values: for the newest source, its
+        own values (`newest`, wide, columns `observed`); otherwise `upd` (key_id, col, vs)."""
         srcs = sorted(self.sources(ds) + [line], key=lambda s: (s["snapshot_date"], s["id"]))
         keys = STORE_KEYS[ds]
         allcols = set()
@@ -456,11 +484,19 @@ class Store:
         lp = self._latest(ds)
         have = set(self.con.sql(f"SELECT * FROM read_parquet({_path(lp)}) LIMIT 0").columns) if lp.exists() else set()
         old = (f"read_parquet({_path(lp)})" if lp.exists() else "(SELECT NULL::UINTEGER AS key_id WHERE false)")
-        # updates are pivoted as structs, so that "set to null" differs from "not updated"
-        sel = ", ".join(
-            f"CASE WHEN u.{q(c)} IS NOT NULL THEN u.{q(c)}.v ELSE "
-            f"{'l.' + q(c) if c in have else 'NULL::VARCHAR'} END AS {q(c)}" for c in cols)
-        upd_join = f"LEFT JOIN {_pivot(upd, cols, STRUCT_VS)} u USING (key_id)" if cols else ""
+        def old_val(c: str) -> str:
+            return "l." + q(c) if c in have else "NULL::VARCHAR"
+
+        if newest is not None:
+            obs = set(observed or [])
+            sel = ", ".join(f"CASE WHEN t.key_id IS NOT NULL THEN t.{q(c)} ELSE {old_val(c)} END AS {q(c)}"
+                            if c in obs else f"{old_val(c)} AS {q(c)}" for c in cols)
+            upd_join = f"LEFT JOIN {newest} t USING (key_id)"
+        else:
+            # updates are pivoted as structs, so that "set to null" differs from "not updated"
+            sel = ", ".join(f"CASE WHEN u.{q(c)} IS NOT NULL THEN u.{q(c)}.v ELSE {old_val(c)} END AS {q(c)}"
+                            for c in cols)
+            upd_join = f"LEFT JOIN {_pivot(upd, cols, STRUCT_VS)} u USING (key_id)" if cols else ""
         dates = _sql_list([s["snapshot_date"] for s in srcs])
         full = [i + 1 for i, s in enumerate(srcs) if s["scope"] == "full"]
         if full:

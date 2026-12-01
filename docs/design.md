@@ -15,14 +15,14 @@ Background: `explore/FINDINGS.md` (the sources) and `explore/DESIGN.md` (the app
 | 5 | Where it runs | GitHub Actions only, public repo under EwoutH. Historical sources and backfills are ingested locally with the same code. |
 | 6 | Fleet on date D | See [Queries](#queries). |
 | 7 | 2025 voertuigen file | Kept as a partial source with scope `truncated subset of personenauto`. Vehicles absent from it mean nothing. |
-| 8 | Brandstof key | `(kenteken, brandstof_omschrijving)`; volgnummer is an ordinary column. |
+| 8 | Brandstof key | `(kenteken, brandstof_omschrijving)`; volgnummer is an ordinary column. In the store a third part, `occurrence`, tells apart the rare repeats (see [Keys](#keys)). |
 
 The store never repairs values. Publisher recodings, format changes and the .sav losses are stored as observed and documented in the source log. Corrections belong in a later interpretation layer on top (out of scope for v1).
 
 ## Concepts
 
-- **Source**: one input file of one dataset. Its id is `<dataset>-<snapshot date>-<tag>`, e.g. `voertuigen-2017-12-07-sav`, `brandstof-2025-09-16-elektriciteit`.
-- **Snapshot date**: the date the data describes. For voertuigen, the latest `datum_tenaamstelling` in the file. For brandstof, the snapshot date of the voertuigen file from the same download, or the download date − 1 if there is none.
+- **Source**: one input file of one dataset. Its id is `<dataset>-<snapshot date>-<tag>`, e.g. `voertuigen-2017-11-30-sav` (the .sav file is dated 2017-12-07, its data ends on 2017-11-30), `brandstof-2025-09-15-elektriciteit`. The tag is optional; it marks a source that is not a plain bulk export or shares its date with another source.
+- **Snapshot date**: the date the data describes. For voertuigen, the latest `datum_tenaamstelling` in the file. For brandstof, the snapshot date of the voertuigen file from the same download, or the download date − 1 if there is none. The pairing of the historical files is in `historical.toml`.
 - **Order key** `o = (snapshot date, source id)`: a total order on sources that doesn't depend on when they were added.
 - **Observation**: a source observes column *c* of key *k* if *k* is in the file and *c* is in its header. Missing keys and missing columns are not observed; nothing is inferred from them.
 - **Canonical column names**: the current API field names, with an alias table for renamed headers. Retired and unknown columns keep their own snake-case name. A new column needs no migration.
@@ -30,22 +30,23 @@ The store never repairs values. Publisher recodings, format changes and the .sav
 
 ## Store format (version 1)
 
-Per dataset (`voertuigen`, `brandstof`), all files are parquet with zstd compression:
+Per dataset (`voertuigen`, `brandstof`), all files are parquet with zstd compression (`<dataset>/keys.parquet`, `<dataset>/events/<source>.parquet`, …). `store.json` holds the format version and, for a test store, the sample modulus (a store built from the 1/N of kentekens with `md5_number(kenteken) % N = 0`).
 
 | File | Columns | Notes |
 |---|---|---|
-| `keys` | `key_id uint32, kenteken[, brandstof_omschrijving]` | Append-only. New keys get the next ids, in key order within the source that introduces them. |
-| `events/<source>` | `key_id, col, v` sorted by `(key_id, col)` | One row where this source observed a value different from the previous observation of that (key, column) in order *o*. The first observation is always an event. `v` is the exact string from the reader. Derived columns are excluded. |
+| `keys` | `key_id uint32, kenteken[, brandstof_omschrijving, occurrence]` | Append-only. New keys get the next ids, in key order within the source that introduces them. |
+| `events/<source>` | `key_id, col, v` sorted by `(col, key_id)` | One row where this source observed a value different from the previous observation of that (key, column) in order *o*. The first observation is an event unless it is null: a (key, column) without events decodes as null. `v` is the exact string from the reader. Derived columns are excluded. |
 | `exceptions/<source>` | `key_id, col, v` | Derived-column cells where the rule doesn't hold. Usually empty. |
-| `membership` | `key_id, sources` | A bitmap over the sources in order *o*: which sources contain the key. Rewritten on every update (~0.06 GB). |
+| `membership` | `key_id, bits` | A string of `0`/`1` over the dataset's sources in order *o*: which sources contain the key. Rewritten on every update (~0.06 GB). |
 | `latest` | `key_id`, key columns, one column per canonical column, `last_seen`, `alive` | Every key ever seen, with the latest known value per column. `alive` follows the rule for the most recent date. Used by ingest as the previous state, and by users as the ready-made "latest" table. |
 
 `sources.jsonl` has one JSON line per source:
 
 ```json
 {"id": "voertuigen-2022-01-25", "dataset": "voertuigen", "file": "Open_Data_RDW__Gekentekende_voertuigen_20220127.csv",
- "bytes": 0, "sha256": "…", "format": "csv", "reader": "duckdb 1.x, all varchar",
- "profile": {"bom": false, "eol": "\n", "sep": ",", "quote_all_nonempty": false, "header": "…", "last_row_fields": null},
+ "bytes": 0, "sha256": "…", "format": "csv", "reader": "duckdb 2.0.1, all varchar",
+ "profile": {"bom": false, "eol": "\n", "sep": ",", "quote": "\"", "quoting": "minimal", "header_line": "…",
+             "trailing_eol": true, "last_row_fields": null},
  "columns": [{"header": "Kenteken", "col": "kenteken"}, …],
  "derived": {"vervaldatum_apk_dt": {"rule": "date_dt", "from": "vervaldatum_apk", "format": "%m/%d/%Y %I:%M:%S %p"},
              "api_gekentekende_voertuigen_assen": {"rule": "constant", "value": "https://…"}},
@@ -53,25 +54,37 @@ Per dataset (`voertuigen`, `brandstof`), all files are parquet with zstd compres
  "content_sha256": "…", "events": 0, "exceptions": 0, "notes": ["…"]}
 ```
 
+The profile of a CSV source: BOM, line ending, separator, the quoting rule (`minimal`: quote a field only if it contains the separator, a quote or a line break, or is the empty string; `all_nonempty`: quote every non-empty field; null if neither reproduces the first megabyte), the header line as is, and whether the file ends with a line ending (if not, `last_row_fields` is the number of fields on the cut-off last line). A parquet source records its column names and types, a .sav source its encoding and SPSS variable formats. A source in a sample store also has `"sample": {"modulus": N, "rows": …}`; `rows` is always the row count of the whole file.
+
 `content_sha256` is the hash of the source's content in a fixed form: the original header names, then the rows sorted by key, with fields joined by `\x1f`, rows ended by `\x1e`, and null written as `\x00`. It is computed from the file at ingest and must match after every rebuild.
 
 `manifest.json` lists the store format version and, for every file, its name, size and SHA-256.
 
+**Event file layout.** Sorted by `(col, key_id)`, written with pyarrow: `key_id` delta-encoded, `col` and `v` dictionary-encoded, zstd, row groups of 1M rows. Measured on the 1% sample of all 18 sources (`scripts/measure_layout.py`, sizes ×100): voertuigen events 1.36 GB against 1.92 GB sorted by `(key_id, col)` as DuckDB writes it (DuckDB dictionary-encodes `key_id`, which costs 12× more than delta encoding once the keys are no longer in runs); brandstof 0.25 against 0.45 GB. A query on three voertuigen columns reads 9% of the row groups instead of all of them (brandstof: 39%). Decoding a whole source takes the same time in both layouts.
+
 **Order independence.** Adding a source in the middle of the order writes its own event file and updates the events of the next observer of each (key, column) it touches. Key ids depend on the order sources were added, so "the same store" means the same decoded content, not the same bytes. A test checks this.
+
+## Keys
+
+Voertuigen: `kenteken`, unique in every source (a duplicate is rejected). Brandstof: `(kenteken, brandstof_omschrijving)` repeats in three rows of the historical files, each time the same fuel under two volgnummers (2019-07: ZF557V LPG as 2 and 3; 2020-01: ZG533B Elektriciteit, 22NJF4 LPG). Rather than reject a whole file for one row, the store key has a third part, `occurrence`: 1 for the first row of a (kenteken, omschrijving) in volgnummer order, 2 for the second, and so on. It is 1 in every other row, so sources without volgnummer key exactly as before. The log notes how many repeats a source has. `brandstof_omschrijving` can be empty (0–4 rows per file); keys compare it null-safely.
 
 ## Ingest
 
 `rdwhist add <file> [--scope …] [--tag …]`:
 
-1. **Read** the file with the pinned reader, all columns as text (DuckDB for CSV and parquet, pyreadstat for .sav). Record the format profile, size, SHA-256 and row count.
+1. **Read** the file with the pinned reader, all columns as text, into a staged parquet copy with positional column names (`c0`, `c1`, …), so any header survives. Record the format profile, size, SHA-256 and row count. The readers are pinned in `pyproject.toml` (DuckDB 2.0.1, pyreadstat 1.3.8), because their output defines the content:
+   - CSV: DuckDB `read_csv` with explicit options (separator from the profile, `"` as quote and escape, no type detection). An unquoted empty field is null, a quoted empty field (`""`) is the empty string. Whitespace is kept.
+   - Parquet: DuckDB, every column cast to text.
+   - .sav: pyreadstat. Strings that are empty or only spaces are null; numbers are written in the shortest form that reads back as the same double, without a trailing `.0` (`1.968`, `499`).
 2. **Check** the file and reject it if any of these fail:
-   - it contains NUL runs;
-   - the header doesn't match the dataset (unknown columns are allowed but flagged);
+   - a CSV contains NUL bytes (parquet and .sav files contain them by nature);
+   - the header doesn't match the dataset: a key column is missing, two headers map to the same column, or more than half the columns are unknown (unknown columns are allowed but flagged in the notes);
+   - a CSV's last line is cut off (no line ending at the end), unless the source is registered as `truncated: …`;
    - for a source registered as `full`, the row count is more than 0.5% below the API count;
-   - the key is not unique.
-3. **Map** headers to canonical columns and check the derived-column rules. Cells where a rule fails become exceptions.
+   - a kenteken is empty, or the key is not unique.
+3. **Map** headers to canonical columns and check the derived-column rules. A `*_dt` column gets the `date_dt` rule if its date column is in the source and one of the known notations matches more than half of a sample of 5,000 filled rows. An `api_*` column gets the `constant` rule if one value fills at least half the rows. Cells where a rule fails become exceptions.
 4. **Encode.** If the source is the newest, compare it with `latest` and write one events file (the fast path). Otherwise use the middle insert. Then update `keys`, `membership` and `latest`.
-5. **Verify.** Decode the source from the store and compare its `content_sha256`. The log line is written only if this passes.
+5. **Verify.** Decode the source from the store and compare its `content_sha256`; after a middle insert, also every source whose events changed. If anything fails, every store file written by this add is restored.
 
 ## Rebuild
 
@@ -79,7 +92,9 @@ Per dataset (`voertuigen`, `brandstof`), all files are parquet with zstd compres
 
 1. take the keys in its membership and the columns in its header;
 2. take the latest event with order ≤ *o*, and the derived columns from their rules plus exceptions;
-3. rename to the original header and write the file with the profile: CSV with the same BOM, line endings, separator and quoting, or parquet. A .sav source is written as CSV or parquet.
+3. rename to the original header and write the file with the profile: CSV with the same BOM, header line, line endings, separator and quoting, or parquet with the same column names and string types. A .sav source is written as parquet.
+
+`rdwhist verify` rebuilds a source, reads the file back with the reader and compares its `content_sha256`. A CSV source whose rows were sorted by key (brandstof 2023, the test fixtures) comes back byte for byte; the cut-off last row of a truncated file comes back as a complete row with empty fields.
 
 ## Queries
 
@@ -133,7 +148,7 @@ Raw files and caches are not in git. The repo commits use the KiM identity.
 2. Readers, profile, checks and derived-column rules, with tests on fixtures for every format variant (BOM, CRLF, `;` with quoting, Dutch numbers, the truncated last line, .sav).
 3. Encoder and decoder, starting from the prototype in `explore/design/e5_store.py`. Tests: lossless rebuilds, shuffled insertion order giving the same content, middle inserts. Then run them on the 1% sample of all 18 sources.
    - Measure: sort events by `(col, key_id)` instead of `(key_id, col)`, so parquet statistics can skip row groups when only a few columns are needed. Pick whichever gives the better balance of size and query speed.
-4. Download the brandstof file again (the 2026-11-30 copy is broken). Build the full store locally from the 18 historical sources, rebuild every source, and check every `content_sha256`.
+4. First make decoding scale: on the full brandstof 2023 file alone (14.3M rows) the add took ~8 min, but the verify decode, one aggregate and pivot over all events at once, ran for over 20 min, spilling, at ~21 GB RAM (GitHub runners have 16 GB). Decode per column or per key bucket so memory stays bounded. Add the sources found since (2024-09-14 bulk CSVs, SODA JSON 2026-09-28, two Wayback captures), which need gzip and 7z/JSON readers. Download the brandstof file again (the 2026-11-30 copy is broken). Build the full store locally from the 18 historical sources, rebuild every source, and check every `content_sha256`.
 5. Write the query functions and the README, then publish the first release `store-2026-12-xx` after your review.
 6. Write the monthly workflow and run it once by hand to measure disk space, memory and run time.
 
