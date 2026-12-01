@@ -19,23 +19,27 @@ class CheckError(Exception):
 
 
 def check(con: duckdb.DuckDBPyConnection, s: Staged, dataset: str, scope: str,
-          api_rows: int | None = None, key_map: dict[str, str] | None = None) -> list[str]:
+          api_rows: int | None = None, key_map: dict[str, str] | None = None,
+          drop: list[str] | None = None) -> list[str]:
     """Raise CheckError if the source fails a check; return notes (unknown columns and the like)."""
     problems, notes = [], []
     if s.format == "csv" and s.nul_bytes:
         problems.append(f"{s.nul_bytes:,} NUL bytes, the first at offset {s.first_nul:,}")
         raise CheckError(s.file, problems)
 
-    canon = [canonical(dataset, (key_map or {}).get(h, h)) for h in s.header]
-    dup = [c for c, n in Counter(canon).items() if n > 1]
+    # dropped columns are not stored, so not checked either
+    km, drop = key_map or {}, set(drop or ())
+    canon = [None if h in drop else canonical(dataset, km.get(h, h)) for h in s.header]
+    dup = [c for c, n in Counter(canon).items() if n > 1 and c is not None]
     if dup:
         problems.append(f"headers map to the same column: {dup}")
     missing = [k for k in KEYS[dataset] if k not in canon]
     if missing:
         problems.append(f"key column(s) {missing} not in the header")
-    unknown = [h for h, c in zip(s.header, canon) if not is_known(dataset, c)]
-    if len(unknown) * 2 > len(canon):
-        problems.append(f"header doesn't match dataset {dataset}: {len(unknown)} of {len(canon)} unknown")
+    unknown = [h for h, c in zip(s.header, canon) if c is not None and not is_known(dataset, c)]
+    kept = sum(c is not None for c in canon)
+    if len(unknown) * 2 > kept:
+        problems.append(f"header doesn't match dataset {dataset}: {len(unknown)} of {kept} unknown")
     elif unknown:
         notes.append(f"unknown columns, stored under their own name: {unknown}")
 

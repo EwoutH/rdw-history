@@ -16,6 +16,7 @@ Background: `explore/FINDINGS.md` (the sources) and `explore/DESIGN.md` (the app
 | 6 | Fleet on date D | See [Queries](#queries). |
 | 7 | 2025 voertuigen file | Kept as a partial source with scope `truncated subset of personenauto`. Vehicles absent from it mean nothing. |
 | 8 | Brandstof key | `(kenteken, brandstof_omschrijving)`; volgnummer is an ordinary column. In the store a third part, `occurrence`, tells apart the rare repeats (see [Keys](#keys)). |
+| 9 | SODA row ids | `:id` and `:version` of the SODA JSON source are not stored (decided 2026-12-01): a random value per row, about a tenth of the store. That source rebuilds without these two columns, the only exception to decision 2. See [Ingest](#ingest). |
 
 The store never repairs values. Publisher recodings, format changes and the .sav losses are stored as observed and documented in the source log. Corrections belong in a later interpretation layer on top (out of scope for v1).
 
@@ -77,7 +78,8 @@ Voertuigen: `kenteken`, unique in every source (a duplicate is rejected). Brands
    - Parquet: pyarrow, every column cast to text, by position (DuckDB matches column names case-insensitively, so a file with both `m` and `M` would read `m` twice).
    - JSON lines (SODA API exports): DuckDB, one column per key, `json ->> key` as text (strings unquoted); a missing key is null. Columns are the keys of the first row, then the other keys by name. A JSON source is rebuilt as parquet.
    - Compressed files: `.gz` is decompressed first, as far as the stream goes; a stream that ends early is recorded (`"compressed_complete": false`) and the source must be registered as truncated. `.7z` holds one file, extracted with the 7-Zip command line. The SHA-256 is of the compressed file.
-   - Renamed columns: a source can name a key map (`data/key_maps/<name>.json`) from its own column names to API field names, e.g. `hf_flexan` for the short JSON keys of the Hugging Face upload. The SODA system fields `:id`, `:version`, `:created_at` and `:updated_at` are kept as `soda_id`, `soda_version`, `soda_created_at` and `soda_updated_at`.
+   - Renamed columns: a source can name a key map (`data/key_maps/<name>.json`) from its own column names to API field names, e.g. `hf_flexan` for the short JSON keys of the Hugging Face upload. The SODA system fields `:created_at` and `:updated_at` are kept as `soda_created_at` and `soda_updated_at`.
+   - Dropped columns: a source can list headers that are not stored (`drop` in `historical.toml`, `dropped_columns` in the source log). They are left out of the source's columns and its `content_sha256`, so the source rebuilds without them by design. Only the SODA JSON source uses this, for `:id` and `:version`: a random string and number per row, 0.43 GB of the store, with no meaning for the vehicle.
    - .sav: pyreadstat. Strings that are empty or only spaces are null; numbers are written in the shortest form that reads back as the same double, without a trailing `.0` (`1.968`, `499`).
 2. **Check** the file and reject it if any of these fail:
    - a CSV contains NUL bytes (parquet and .sav files contain them by nature);
@@ -143,7 +145,7 @@ Workflow `monthly.yml`, on `cron: 17 4 1-4 * *` and on manual dispatch: 05:17 Am
 7. Commit the new `sources.jsonl` lines to `main` through the GitHub API, so the commit is signed by GitHub. The release is authoritative. If this commit fails, the next run restores it from the release.
 8. Prune old releases (see below).
 
-Every release contains the complete store. A user needs one release, and any later release holds everything an earlier one does. Retention: keep the first release of each year and the 3 most recent releases; delete the others, with their tags. The recent ones allow a rollback if a release turns out to be wrong; the yearly ones are fixed reference points that can be cited. Release assets are flat, so files are named `<dataset>__<table>[__<source>].parquet`. Every file stays below the 2 GiB asset limit: the largest event file is the first full voertuigen source at ~0.5 GB (measured: 2022 alone, 461 MB), and `latest` for voertuigen is ~0.6–1 GB. A release is about 4.7 GB, estimated from the 1% sample of all 23 historical sources; 0.43 GB of that is `soda_id` and `soda_version` of the SODA JSON source (one random string per row).
+Every release contains the complete store. A user needs one release, and any later release holds everything an earlier one does. Retention: keep the first release of each year and the 3 most recent releases; delete the others, with their tags. The recent ones allow a rollback if a release turns out to be wrong; the yearly ones are fixed reference points that can be cited. Release assets are flat, so files are named `<dataset>__<table>[__<source>].parquet`. Every file stays below the 2 GiB asset limit: the largest event file is the first full voertuigen source at ~0.5 GB (measured: 2022 alone, 461 MB), and `latest` for voertuigen is ~0.6–1 GB. A release is about 4.3 GB, estimated from the 1% sample of all 23 historical sources (4.7 GB before `:id` and `:version` of the SODA JSON source were dropped).
 
 Workflow `check.yml`, on push and PR: run the tests on small synthetic fixtures and check `sources.jsonl` against its schema.
 

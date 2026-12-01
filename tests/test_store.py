@@ -297,12 +297,13 @@ def test_jsonl_source_with_key_map(tmp_path):
     for order in ([a, j, c], [c, a, j]):
         st = Store(tmp_path / f"s{order[0].stem}")
         for p in order:
-            kw = {"key_map": "hf_flexan"} if p == j else {}
+            kw = {"key_map": "hf_flexan", "drop": ["i"]} if p == j else {}
             st.add(p, "voertuigen", download_date={"a": "2025-01-03", "j": "2026-09-29", "c": "2026-10-01"}[p.stem],
                    scope="full" if p != c else "subset: test", **kw)
         js = st.source("voertuigen-2026-09-27")
+        assert js["dropped_columns"] == ["i"]  # soda_id: one random string per row
         assert {x["header"]: x["col"] for x in js["columns"]} == {
-            "i": "soda_id", "u": "soda_updated_at", "k": "kenteken", "m": "merk", "d": "datum_tenaamstelling",
+            "u": "soda_updated_at", "k": "kenteken", "m": "merk", "d": "datum_tenaamstelling",
             "M": "vermogen_massarijklaar", "S": "datum_tenaamstelling_dt"}
         assert js["derived"]["datum_tenaamstelling_dt"]["format"] == "%Y-%m-%dT%H:%M:%S.000"
         for s in st.log():

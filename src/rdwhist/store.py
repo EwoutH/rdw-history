@@ -63,7 +63,7 @@ def source_sql(rel: str, ds: str, cmap: dict[str, str], sample: int | None = Non
     extra = ""
     if "occurrence" in STORE_KEYS[ds]:
         part = ", ".join(cmap[k] for k in KEYS[ds])
-        order = ", ".join(f"c{i}" for i in range(len([c for c in cmap if c != "occurrence"])))
+        order = ", ".join(v for c, v in cmap.items() if c != "occurrence")
         if OCCURRENCE_ORDER in cmap:
             v = cmap[OCCURRENCE_ORDER]
             order = f"try_cast({v} AS BIGINT) NULLS LAST, {order}"
@@ -304,16 +304,22 @@ class Store:
     def add(self, path: Path, dataset: str, *, tag: str | None = None, scope: str = "full",
             download_date: str | None = None, snapshot_date: str | None = None,
             api_rows: int | None = None, notes: list[str] | None = None,
-            key_map: str | None = None) -> dict:
+            key_map: str | None = None, drop: list[str] | None = None) -> dict:
         """Read, check, encode and verify a source file. Returns its log line. `key_map` names a map
-        from the file's column names to API field names (for sources with renamed columns)."""
+        from the file's column names to API field names (for sources with renamed columns). `drop`
+        lists headers that are not stored: the source then rebuilds without them, by design."""
         if dataset not in DATASETS:
             raise StoreError(f"unknown dataset {dataset}")
         s = stage(Path(path), self.staging, self.con)
         kmap = columns_key_map(key_map) if key_map else {}
-        notes = list(notes or []) + check(self.con, s, dataset, scope, api_rows, kmap)
-        canon = [canonical(dataset, kmap.get(h, h)) for h in s.header]
-        cmap = {c: f"c{i}" for i, c in enumerate(canon)}
+        dropped = list(drop or [])
+        if missing := [h for h in dropped if h not in s.header]:
+            raise StoreError(f"columns to drop not in the header: {missing}")
+        notes = list(notes or []) + check(self.con, s, dataset, scope, api_rows, kmap, dropped)
+        keep = [i for i, h in enumerate(s.header) if h not in dropped]
+        header = [s.header[i] for i in keep]
+        canon = [canonical(dataset, kmap.get(h, h)) for h in header]
+        cmap = {c: f"c{i}" for i, c in zip(keep, canon)}
         rel = staged_rel(self.con, s)
         if snapshot_date is None:
             snapshot_date = self._snapshot_date(dataset, rel, cmap, download_date)
@@ -332,17 +338,20 @@ class Store:
         key_order = ", ".join(f"{cmap[k]} NULLS FIRST" for k in STORE_KEYS[dataset])
         sample_rows = self.con.sql(f"SELECT count(*) FROM {src}").fetchall()[0][0]
         content, _ = content_sha256(
-            query_batches(self.con, f"SELECT {', '.join(s.cols)} FROM {src} ORDER BY {key_order}"), s.header)
+            query_batches(self.con, f"SELECT {', '.join(f'c{i}' for i in keep)} FROM {src} ORDER BY {key_order}"),
+            header)
         rules = detect(self.con, src, {c: v for c, v in cmap.items() if c != "occurrence"}, sample_rows)
         line = {
             "id": sid, "dataset": dataset, "file": s.file, "bytes": s.bytes, "sha256": s.sha256,
             "format": s.format, "reader": s.reader, "profile": s.profile,
-            "columns": [{"header": h, "col": c} for h, c in zip(s.header, canon)],
+            "columns": [{"header": h, "col": c} for h, c in zip(header, canon)],
             "derived": rules, "rows": s.rows, "snapshot_date": snapshot_date, "download_date": download_date,
             "scope": scope, "content_sha256": content, "events": None, "exceptions": None, "notes": notes,
         }
         if key_map:
             line["key_map"] = key_map
+        if dropped:
+            line["dropped_columns"] = dropped
         if self.sample:
             line["sample"] = {"modulus": self.sample, "rows": sample_rows}
         with self._transaction():

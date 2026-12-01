@@ -169,4 +169,5 @@ tag = "api"
 download_date = "2026-09-29"
 scope = "full"
 key_map = "hf_flexan"
-notes = ["SODA API JSON lines from Hugging Face Flexan/All-Dutch-Vehicles-compressed (SHA-256 matches; no licence stated, the data is CC0). Short keys mapped back with key map hf_flexan; system fields kept as soda_*. The uploader dropped the api_* columns; type_remsysteem_voertuig_code is absent because it is empty in every row. Notation differs from the CSV export: ISO _dt, numbers with a fixed number of decimals (0.10, 13.84200)."]
+drop = ["i", "v"]
+notes = ["SODA API JSON lines from Hugging Face Flexan/All-Dutch-Vehicles-compressed (SHA-256 matches; no licence stated, the data is CC0). Short keys mapped back with key map hf_flexan; system fields :created_at and :updated_at kept as soda_created_at and soda_updated_at. :id and :version (keys i and v) are dropped: a random string per row, 0.43 GB of the store, with no meaning for the vehicle; the source rebuilds without them. The uploader dropped the api_* columns; type_remsysteem_voertuig_code is absent because it is empty in every row. Notation differs from the CSV export: ISO _dt, numbers with a fixed number of decimals (0.10, 13.84200)."]
