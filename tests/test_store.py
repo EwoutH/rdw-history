@@ -124,7 +124,7 @@ def build(root: Path, sources: list[dict], order: list[int], **kw) -> Store:
     st = Store(root, **kw)
     for i in order:
         s = sources[i]
-        st.add(s["path"], s["dataset"], tag=s["tag"], scope=s["scope"], snapshot_date=s["snapshot_date"])
+        st.add(s["path"], s["dataset"], tag=s.get("tag"), scope=s["scope"], snapshot_date=s["snapshot_date"])
     return st
 
 
@@ -257,3 +257,28 @@ def test_latest_and_alive(tmp_path):
         "CC": ("z", "2021-01-01", True),
         "DD": ("w", "2022-01-01", True),  # first seen in a partial source after the latest full one
     }
+
+
+def test_repeated_brandstof_key(tmp_path):
+    """(kenteken, omschrijving) repeats under different volgnummers in the 2019 and 2020 files."""
+    head = "Kenteken,Brandstof volgnummer,Brandstof omschrijving,Emissieklasse\n"
+    a = tmp_path / "a.csv"
+    a.write_text(head + "ZF557V,1,Benzine,Euro 4\nZF557V,2,LPG,\nZF557V,3,LPG,x\nZZ11ZZ,1,,\n", "utf-8")
+    b = tmp_path / "b.csv"
+    b.write_text(head + "ZF557V,1,Benzine,4\nZF557V,2,LPG,y\nZZ11ZZ,1,,5\n", "utf-8")
+    c = tmp_path / "c.csv"
+    c.write_text("Kenteken,Brandstof omschrijving\nZF557V,Benzine\nZF557V,LPG\nZF557V,LPG\n", "utf-8")
+    srcs = [{"path": p, "dataset": "brandstof", "snapshot_date": d, "tag": None, "scope": "full"}
+            for p, d in [(a, "2019-07-20"), (b, "2020-01-26"), (c, "2021-01-01")]]
+    ref = None
+    for j, order in enumerate([[0, 1, 2], [2, 1, 0], [1, 2, 0]]):
+        st = build(tmp_path / f"s{j}", srcs, order)
+        for s in st.log():
+            assert st.verify(s["id"])["content_ok"], s["id"]
+        assert any("occur more than once" in n for n in st.source("brandstof-2019-07-20")["notes"])
+        cs = canonical_store(st)
+        assert ref is None or cs == ref
+        ref = cs
+    rows = st.con.sql(f"SELECT kenteken, brandstof_omschrijving, occurrence, brandstof_volgnummer "
+                      f"FROM '{st._latest('brandstof')}' ORDER BY ALL").fetchall()
+    assert ("ZF557V", "LPG", 2, "3") in rows

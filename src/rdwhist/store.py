@@ -29,7 +29,7 @@ from pathlib import Path
 import duckdb
 
 from .checks import check
-from .columns import DATASETS, KEYS, canonical, column_order
+from .columns import DATASETS, KEYS, OCCURRENCE_ORDER, STORE_KEYS, canonical, column_order
 from .content import content_sha256, write_csv, write_parquet
 from .derived import detect, lit, q, rule_sql
 from .readers import Staged, stage, staged_rel
@@ -47,13 +47,63 @@ def _path(p: Path) -> str:
     return lit(str(p))
 
 
+def source_sql(rel: str, ds: str, cmap: dict[str, str], sample: int | None = None) -> tuple[str, dict[str, str]]:
+    """The source as SQL (staged columns c0..cN), with the brandstof `occurrence` key column, and the
+    sample filter. Returns the SQL and the column map extended with the occurrence column."""
+    cmap = dict(cmap)
+    extra = ""
+    if "occurrence" in STORE_KEYS[ds]:
+        part = ", ".join(cmap[k] for k in KEYS[ds])
+        order = ", ".join(f"c{i}" for i in range(len([c for c in cmap if c != "occurrence"])))
+        if OCCURRENCE_ORDER in cmap:
+            v = cmap[OCCURRENCE_ORDER]
+            order = f"try_cast({v} AS BIGINT) NULLS LAST, {order}"
+        extra = f", row_number() OVER (PARTITION BY {part} ORDER BY {order})::UTINYINT AS occ"
+        cmap["occurrence"] = "occ"
+    where = f" WHERE md5_number({cmap['kenteken']}) % {sample} = 0" if sample else ""
+    return f"(SELECT *{extra} FROM {rel}{where})", cmap
+
+
+STRUCT_VS = "{'v': vs}"
+KEY_TYPES = {"kenteken": "VARCHAR", "brandstof_omschrijving": "VARCHAR", "occurrence": "UTINYINT"}
+
+
+def _pivot(tall: str, cols: list[str], value: str) -> str:
+    """Wide relation key_id, cols from a tall relation (key_id, col, ...) with one row per (key_id, col)."""
+    return f"(PIVOT {tall} ON col IN ({', '.join(lit(c) for c in cols)}) USING first({value}) GROUP BY key_id)"
+
+
 class StoreError(Exception):
     pass
 
 
+def snapshot_date(con: duckdb.DuckDBPyConnection, ds: str, rel: str, cmap: dict, download_date: str | None) -> str:
+    """The date a source describes: for voertuigen the latest datum_tenaamstelling up to the download
+    date, otherwise the download date - 1."""
+    if ds == "voertuigen" and "datum_tenaamstelling" in cmap:
+        c = cmap["datum_tenaamstelling"]
+        d = f"coalesce(try_strptime({c}, '%Y%m%d'), try_strptime({c}, '%d/%m/%Y'))::DATE"
+        cond = f" WHERE {d} <= {lit(download_date)}::DATE" if download_date else ""
+        r = con.sql(f"SELECT max({d}) FROM {rel}{cond}").fetchall()[0][0]
+        if r:
+            return r.isoformat()
+    if download_date:
+        return (dt.date.fromisoformat(download_date) - dt.timedelta(days=1)).isoformat()
+    raise StoreError("cannot tell the snapshot date: give snapshot_date or download_date")
+
+
+def file_snapshot_date(path: Path, ds: str, download_date: str | None, work: Path) -> str:
+    """Snapshot date of a source file (stages it)."""
+    con = duckdb.connect()
+    s = stage(Path(path), work, con)
+    cmap = {canonical(ds, h): f"c{i}" for i, h in enumerate(s.header)}
+    return snapshot_date(con, ds, staged_rel(con, s), cmap, download_date)
+
+
 class Store:
     def __init__(self, root: Path, *, sample: int | None = None, work: Path | None = None,
-                 memory_limit: str | None = None, event_sort: tuple[str, str] = EVENT_SORT):
+                 staging: Path | None = None, memory_limit: str | None = None,
+                 event_sort: tuple[str, str] = EVENT_SORT):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         meta = self.root / "store.json"
@@ -69,6 +119,7 @@ class Store:
             meta.write_text(json.dumps({"format": FORMAT, "sample": sample}) + "\n", "utf-8")
         self.work = Path(work) if work else self.root.parent / (self.root.name + ".work")
         self.work.mkdir(parents=True, exist_ok=True)
+        self.staging = Path(staging) if staging else self.work
         self.event_sort = event_sort
         self.con = duckdb.connect()
         tmp = self.work / "duckdb_tmp"
@@ -181,10 +232,10 @@ class Store:
 
     def _key_join(self, ds: str, a: str, b: str) -> str:
         return " AND ".join(f"{a}.{k} IS NOT DISTINCT FROM {b}.{k}" if k != "kenteken" else f"{a}.{k} = {b}.{k}"
-                            for k in KEYS[ds])
+                            for k in STORE_KEYS[ds])
 
     def _key_order(self, ds: str, prefix: str = "") -> str:
-        return ", ".join(f"{prefix}{k} NULLS FIRST" for k in KEYS[ds])
+        return ", ".join(f"{prefix}{k} NULLS FIRST" for k in STORE_KEYS[ds])
 
     def _members(self, ds: str, pos: int) -> str:
         """Keys in the source at (0-based) position pos."""
@@ -200,11 +251,11 @@ class Store:
             p = self._events(ds, s["id"])
             parts.append(f"SELECT key_id, col, v, {i} AS r FROM read_parquet({_path(p)}) "
                          f"WHERE col IN ({', '.join(lit(c) for c in cols)})")
-        aggs = ", ".join(f"arg_max_null(v, r) FILTER (WHERE col = {lit(c)}) AS {q(c)}" for c in cols)
         if not parts or not cols:
             nulls = ", ".join(f"NULL::VARCHAR AS {q(c)}" for c in cols)
             return f"(SELECT NULL::UINTEGER AS key_id{', ' + nulls if nulls else ''} WHERE false)"
-        return f"(SELECT key_id, {aggs} FROM ({' UNION ALL '.join(parts)}) GROUP BY key_id)"
+        tall = f"(SELECT key_id, col, arg_max_null(v, r) AS v FROM ({' UNION ALL '.join(parts)}) GROUP BY key_id, col)"
+        return _pivot(tall, cols, "v")
 
     # --- add -----------------------------------------------------------------------------------
 
@@ -214,7 +265,7 @@ class Store:
         """Read, check, encode and verify a source file. Returns its log line."""
         if dataset not in DATASETS:
             raise StoreError(f"unknown dataset {dataset}")
-        s = stage(Path(path), self.work, self.con)
+        s = stage(Path(path), self.staging, self.con)
         notes = list(notes or []) + check(self.con, s, dataset, scope, api_rows)
         canon = [canonical(dataset, h) for h in s.header]
         cmap = {c: f"c{i}" for i, c in enumerate(canon)}
@@ -227,15 +278,17 @@ class Store:
         if any(x["sha256"] == s.sha256 for x in self.log()):
             raise StoreError(f"{s.file} is already in the store")
 
-        where = ""
-        if self.sample:
-            where = f" WHERE md5_number({cmap['kenteken']}) % {self.sample} = 0"
-        src = f"(SELECT * FROM {rel}{where})"
-        key_order = ", ".join(f"{cmap[k]} NULLS FIRST" for k in KEYS[dataset])
+        src, cmap = source_sql(rel, dataset, cmap, self.sample)
+        sample_file = self.work / "source.parquet"
+        if self.sample or src != f"(SELECT * FROM {rel})":
+            # materialise the sample or the occurrence column once, rather than in every query
+            self.con.sql(f"COPY {src} TO {_path(sample_file)} (FORMAT parquet, COMPRESSION zstd)")
+            src = f"read_parquet({_path(sample_file)})"
+        key_order = ", ".join(f"{cmap[k]} NULLS FIRST" for k in STORE_KEYS[dataset])
         sample_rows = self.con.sql(f"SELECT count(*) FROM {src}").fetchall()[0][0]
         content, _ = content_sha256(self.con, f"SELECT {', '.join(s.cols)} FROM {src} ORDER BY {key_order}",
                                     s.header)
-        rules = detect(self.con, src, cmap, sample_rows)
+        rules = detect(self.con, src, {c: v for c, v in cmap.items() if c != "occurrence"}, sample_rows)
         line = {
             "id": sid, "dataset": dataset, "file": s.file, "bytes": s.bytes, "sha256": s.sha256,
             "format": s.format, "reader": s.reader, "profile": s.profile,
@@ -255,26 +308,18 @@ class Store:
                 want = self.source(t)["content_sha256"]
                 if got != want:
                     raise StoreError(f"{t}: decoded content {got[:12]} != source content {want[:12]}")
+        sample_file.unlink(missing_ok=True)
         return line
 
     def _snapshot_date(self, ds: str, rel: str, cmap: dict, download_date: str | None) -> str:
-        if ds == "voertuigen" and "datum_tenaamstelling" in cmap:
-            c = cmap["datum_tenaamstelling"]
-            d = f"coalesce(try_strptime({c}, '%Y%m%d'), try_strptime({c}, '%d/%m/%Y'))::DATE"
-            cond = f" WHERE {d} <= {lit(download_date)}::DATE" if download_date else ""
-            r = self.con.sql(f"SELECT max({d}) FROM {rel}{cond}").fetchall()[0][0]
-            if r:
-                return r.isoformat()
-        if download_date:
-            return (dt.date.fromisoformat(download_date) - dt.timedelta(days=1)).isoformat()
-        raise StoreError("cannot tell the snapshot date: give snapshot_date or download_date")
+        return snapshot_date(self.con, ds, rel, cmap, download_date)
 
     def _encode(self, line: dict, src: str, cmap: dict[str, str]) -> list[str]:
         """Write the events, exceptions, keys, membership and latest for a new source.
         Returns the ids of other sources whose events were changed."""
         ds, sid = line["dataset"], line["id"]
         con = self.con
-        keys = KEYS[ds]
+        keys = STORE_KEYS[ds]
         rules = line["derived"]
         observed = [c for c in cmap if c not in keys and c not in rules]
         olds = self.sources(ds)
@@ -289,7 +334,7 @@ class Store:
         if kp.exists():
             con.sql(f"CREATE OR REPLACE TEMP TABLE keys_old AS SELECT * FROM read_parquet({_path(kp)})")
         else:
-            cols = ", ".join(f"NULL::VARCHAR AS {k}" for k in keys)
+            cols = ", ".join(f"NULL::{KEY_TYPES[k]} AS {k}" for k in keys)
             con.sql(f"CREATE OR REPLACE TEMP TABLE keys_old AS SELECT NULL::UINTEGER AS key_id, {cols} WHERE false")
         sk = ", ".join(f"{cmap[k]} AS {k}" for k in keys)
         con.sql(f"""CREATE OR REPLACE TEMP TABLE keys_new AS
@@ -403,7 +448,7 @@ class Store:
     def _update_latest(self, ds: str, line: dict, upd: str) -> None:
         """Rewrite latest from the old latest plus `upd` (key_id, col, vs): new last values."""
         srcs = sorted(self.sources(ds) + [line], key=lambda s: (s["snapshot_date"], s["id"]))
-        keys = KEYS[ds]
+        keys = STORE_KEYS[ds]
         allcols = set()
         for s in srcs:
             allcols |= {x["col"] for x in s["columns"] if x["col"] not in keys and x["col"] not in s["derived"]}
@@ -411,11 +456,11 @@ class Store:
         lp = self._latest(ds)
         have = set(self.con.sql(f"SELECT * FROM read_parquet({_path(lp)}) LIMIT 0").columns) if lp.exists() else set()
         old = (f"read_parquet({_path(lp)})" if lp.exists() else "(SELECT NULL::UINTEGER AS key_id WHERE false)")
-        upiv = ", ".join(f"count(*) FILTER (WHERE col = {lit(c)}) > 0 AS {q('h:' + c)}, "
-                         f"max(vs) FILTER (WHERE col = {lit(c)}) AS {q('u:' + c)}" for c in cols)
+        # updates are pivoted as structs, so that "set to null" differs from "not updated"
         sel = ", ".join(
-            f"CASE WHEN coalesce(u.{q('h:' + c)}, false) THEN u.{q('u:' + c)} ELSE "
+            f"CASE WHEN u.{q(c)} IS NOT NULL THEN u.{q(c)}.v ELSE "
             f"{'l.' + q(c) if c in have else 'NULL::VARCHAR'} END AS {q(c)}" for c in cols)
+        upd_join = f"LEFT JOIN {_pivot(upd, cols, STRUCT_VS)} u USING (key_id)" if cols else ""
         dates = _sql_list([s["snapshot_date"] for s in srcs])
         full = [i + 1 for i, s in enumerate(srcs) if s["scope"] == "full"]
         if full:
@@ -425,12 +470,13 @@ class Store:
             alive = "strpos(m.bits, '1') > 0"
         last = f"{dates}[length(m.bits) - strpos(reverse(m.bits), '1') + 1]::DATE"
         self._copy(f"""
-            SELECT k.key_id, {', '.join('k.' + c for c in keys)}, {sel},
+            SELECT k.key_id, {', '.join('k.' + c for c in keys)}, {sel + ',' if sel else ''}
                    {last} AS last_seen, {alive} AS alive
             FROM read_parquet({_path(self._membership(ds))}) m
             JOIN read_parquet({_path(self._keys(ds))}) k USING (key_id)
             LEFT JOIN {old} l USING (key_id)
-            LEFT JOIN (SELECT key_id, {upiv} FROM {upd} GROUP BY key_id) u USING (key_id)""", lp, "key_id")
+            {upd_join}""",
+                   lp, "key_id")
 
     # --- decode --------------------------------------------------------------------------------
 
@@ -441,7 +487,7 @@ class Store:
         ds = s["dataset"]
         srcs = self.sources(ds)
         pos = [x["id"] for x in srcs].index(sid)
-        keys = KEYS[ds]
+        keys = STORE_KEYS[ds]
         rules = s["derived"]
         cols = [x["col"] for x in s["columns"]]
         observed = [c for c in cols if c not in keys and c not in rules]
@@ -449,9 +495,8 @@ class Store:
         ep = self._exceptions(ds, sid)
         exc = ""
         if rules and ep.exists():
-            piv = ", ".join(f"count(*) FILTER (WHERE col = {lit(c)}) > 0 AS {q('h:' + c)}, "
-                            f"max(v) FILTER (WHERE col = {lit(c)}) AS {q('x:' + c)}" for c in rules)
-            exc = f" LEFT JOIN (SELECT key_id, {piv} FROM read_parquet({_path(ep)}) GROUP BY key_id) x USING (key_id)"
+            piv = _pivot(f"read_parquet({_path(ep)})", list(rules), "{'v': v}")
+            exc = f" LEFT JOIN {piv} x USING (key_id)"
         colsql = {k: f"k.{k}" for k in keys}
         colsql |= {c: f"w.{q(c)}" for c in observed}
         out = []
@@ -459,7 +504,7 @@ class Store:
             if c in rules:
                 gen = rule_sql(rules[c], colsql)
                 if exc:
-                    gen = f"CASE WHEN coalesce(x.{q('h:' + c)}, false) THEN x.{q('x:' + c)} ELSE {gen} END"
+                    gen = f"CASE WHEN x.{q(c)} IS NOT NULL THEN x.{q(c)}.v ELSE {gen} END"
                 out.append(f"{gen} AS c{i}")
             else:
                 out.append(f"{colsql[c]} AS c{i}")
@@ -496,9 +541,10 @@ class Store:
         out = self.rebuild(sid, d / (sid + suffix))
         st = stage(out, d / "work", self.con)
         ds = s["dataset"]
-        kpos = [[x["col"] for x in s["columns"]].index(k) for k in KEYS[ds]]
-        order = ", ".join(f"c{i} NULLS FIRST" for i in kpos)
-        got, _ = content_sha256(self.con, f"SELECT * FROM {staged_rel(self.con, st)} ORDER BY {order}",
+        cmap = {x["col"]: f"c{i}" for i, x in enumerate(s["columns"])}
+        src, cmap = source_sql(staged_rel(self.con, st), ds, cmap)
+        order = ", ".join(f"{cmap[k]} NULLS FIRST" for k in STORE_KEYS[ds])
+        got, _ = content_sha256(self.con, f"SELECT {', '.join(st.cols)} FROM {src} ORDER BY {order}",
                                 [x["header"] for x in s["columns"]])
         res = {"id": sid, "content_ok": got == s["content_sha256"], "file_identical": st.sha256 == s["sha256"],
                "bytes": st.bytes}

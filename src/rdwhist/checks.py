@@ -54,9 +54,12 @@ def check(con: duckdb.DuckDBPyConnection, s: Staged, dataset: str, scope: str,
     if nulls:
         problems.append(f"{nulls:,} rows without kenteken")
     dups = con.sql(f"SELECT count(*) FROM (SELECT 1 FROM {rel} GROUP BY {', '.join(kcols)} "
-                       f"HAVING count(*) > 1)").fetchall()[0][0]
-    if dups:
+                   f"HAVING count(*) > 1)").fetchall()[0][0]
+    if dups and len(kcols) == 1:
         problems.append(f"key {KEYS[dataset]} not unique: {dups:,} duplicated keys")
+    elif dups:
+        notes.append(f"{dups:,} values of {KEYS[dataset]} occur more than once; told apart by `occurrence` "
+                     "(volgnummer order)")
     if problems:
         raise CheckError(s.file, problems)
     return notes

@@ -15,12 +15,20 @@ from importlib import resources
 
 DATASETS = ("voertuigen", "brandstof")
 
-# Key columns per dataset, canonical names. Brandstof is keyed on the description, not the
-# volgnummer: two sources have no volgnummer, and (kenteken, omschrijving) is unique in every source.
+# Key columns per dataset, canonical names, as they appear in the header. Brandstof is keyed on the
+# description, not the volgnummer: two sources have no volgnummer.
 KEYS = {
     "voertuigen": ("kenteken",),
     "brandstof": ("kenteken", "brandstof_omschrijving"),
 }
+# The key in the store. (kenteken, brandstof_omschrijving) repeats in a few rows (three in the 2019
+# and 2020 files, under different volgnummers), so brandstof has a third part: `occurrence`, 1 for
+# the first row of a (kenteken, omschrijving) in volgnummer order, 2 for the second, and so on.
+STORE_KEYS = {
+    "voertuigen": ("kenteken",),
+    "brandstof": ("kenteken", "brandstof_omschrijving", "occurrence"),
+}
+OCCURRENCE_ORDER = "brandstof_volgnummer"
 
 # Headers (snake case) that were renamed, mapped to the current API field name.
 ALIASES = {
