@@ -9,7 +9,7 @@ import pytest
 from conftest import API, CSV_FIXTURES, SAV_ROWS
 from rdwhist.checks import CheckError, check
 from rdwhist.columns import canonical
-from rdwhist.content import content_sha256, write_csv
+from rdwhist.content import content_sha256, query_batches, write_csv
 from rdwhist.derived import detect
 from rdwhist.readers import _parse, sav_cell, stage, staged_rel
 
@@ -46,7 +46,8 @@ def test_bom_lf(con, fixtures, tmp_path):
 def test_rebuild_is_byte_identical(con, fixtures, tmp_path, name):
     s = stage(fixtures / name, tmp_path / "work", con)
     out = tmp_path / ("out_" + name)
-    write_csv(con, sorted_query(con, s, ("c0", "c2") if name == "brandstof.csv" else ("c0",)), s.profile, out)
+    keys = ("c0", "c2") if name == "brandstof.csv" else ("c0",)
+    write_csv(query_batches(con, sorted_query(con, s, keys)), s.profile, out)
     assert out.read_bytes() == CSV_FIXTURES[name]
     assert hashlib.sha256(out.read_bytes()).hexdigest() == s.sha256
 
@@ -134,7 +135,7 @@ def test_derived_rules(con, fixtures, tmp_path):
 
 def test_content_sha256(con, fixtures, tmp_path):
     s = stage(fixtures / "truncated.csv", tmp_path / "work", con)
-    h, n = content_sha256(con, sorted_query(con, s), s.header)
+    h, n = content_sha256(query_batches(con, sorted_query(con, s)), s.header)
     rows = [s.header] + [[v if v is not None else "\x00" for v in r] for r in cells(con, s)]
     expect = hashlib.sha256("".join("\x1f".join(r) + "\x1e" for r in rows).encode()).hexdigest()
     assert (h, n) == (expect, 3)

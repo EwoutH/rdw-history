@@ -1,8 +1,10 @@
-"""Content hash and file writers, streamed from DuckDB queries in Arrow batches."""
+"""Content hash and file writers, on streams of Arrow record batches."""
 
 from __future__ import annotations
 
 import hashlib
+import re
+from collections.abc import Iterable, Iterator
 from pathlib import Path
 
 import duckdb
@@ -26,20 +28,20 @@ def _concat_bytes(arr: pa.Array) -> memoryview:
     return memoryview(arr.buffers()[2]).cast("B")[start:end]
 
 
-def _batches(con: duckdb.DuckDBPyConnection, query: str):
-    reader = con.sql(query).to_arrow_reader(BATCH)
-    for batch in reader:
+def query_batches(con: duckdb.DuckDBPyConnection, query: str) -> Iterator[pa.RecordBatch]:
+    """The result of a query as Arrow record batches."""
+    for batch in con.sql(query).to_arrow_reader(BATCH):
         if batch.num_rows:
             yield batch
 
 
-def content_sha256(con: duckdb.DuckDBPyConnection, query: str, header: list[str]) -> tuple[str, int]:
-    """Hash of a table in the fixed form: header, then rows (in query order), fields joined by \\x1f,
-    rows ended by \\x1e, null written as \\x00. The query must yield the columns in header order."""
+def content_sha256(batches: Iterable[pa.RecordBatch], header: list[str]) -> tuple[str, int]:
+    """Hash of a table in the fixed form: header, then the rows in the given order, fields joined by
+    0x1f, rows ended by 0x1e, null written as 0x00. The batches hold the columns in header order."""
     h = hashlib.sha256()
     h.update((FS.join(header) + RS).encode("utf-8"))
     n = 0
-    for batch in _batches(con, query):
+    for batch in batches:
         cols = [pc.fill_null(batch.column(i).cast(pa.string()), NUL) for i in range(batch.num_columns)]
         rows = pc.binary_join_element_wise(*cols, FS)
         h.update(_concat_bytes(pc.binary_join_element_wise(rows, RS, "")))
@@ -53,15 +55,14 @@ def _csv_field(arr: pa.Array, sep: str, quote_all_nonempty: bool) -> pa.Array:
     if quote_all_nonempty:
         need = pc.is_valid(arr)
     else:
-        special = pc.match_substring_regex(arr, "[" + "".join({sep, '"', "\n", "\r"}) + "]")
+        special = pc.match_substring_regex(arr, "[" + re.escape(sep) + '"\n\r]')
         need = pc.or_(special, pc.equal(arr, ""))
-    out = pc.if_else(need, quoted, arr)
-    return pc.fill_null(out, "")
+    return pc.fill_null(pc.if_else(need, quoted, arr), "")
 
 
-def write_csv(con: duckdb.DuckDBPyConnection, query: str, profile: dict, out: Path) -> int:
-    """Write a query result as CSV with the profile of the source: BOM, header line, separator,
-    quoting and line ending. Rows are written in query order."""
+def write_csv(batches: Iterable[pa.RecordBatch], profile: dict, out: Path) -> int:
+    """Write record batches as CSV with the profile of the source: BOM, header line, separator,
+    quoting and line ending."""
     sep, eol = profile["sep"], profile["eol"]
     quote_all = profile.get("quoting") == "all_nonempty"
     n = 0
@@ -69,33 +70,24 @@ def write_csv(con: duckdb.DuckDBPyConnection, query: str, profile: dict, out: Pa
         if profile.get("bom"):
             f.write(b"\xef\xbb\xbf")
         f.write((profile["header_line"] + eol).encode("utf-8"))
-        for batch in _batches(con, query):
+        for batch in batches:
             cols = [_csv_field(batch.column(i), sep, quote_all) for i in range(batch.num_columns)]
             lines = pc.binary_join_element_wise(*cols, sep)
-            lines = pc.binary_join_element_wise(lines, pa.scalar(eol), "")
-            f.write(_concat_bytes(lines))
+            f.write(_concat_bytes(pc.binary_join_element_wise(lines, eol, "")))
             n += batch.num_rows
     return n
 
 
-def write_parquet(con: duckdb.DuckDBPyConnection, query: str, header: list[str], out: Path,
+def write_parquet(batches: Iterable[pa.RecordBatch], header: list[str], out: Path,
                   types: list[str] | None = None) -> int:
-    """Write a query result as parquet with the original column names (all text)."""
-    writer, n = None, 0
-    for batch in _batches(con, query):
-        arrays = []
-        for i in range(batch.num_columns):
-            t = pa.large_string() if types and types[i] == "large_string" else pa.string()
-            arrays.append(batch.column(i).cast(t))
-        tbl = pa.Table.from_arrays(arrays, names=header)
-        if writer is None:
-            writer = pq.ParquetWriter(out, tbl.schema, compression="zstd")
-        writer.write_table(tbl)
-        n += tbl.num_rows
-    if writer is None:
-        fields = [pa.field(h, pa.large_string() if types and types[i] == "large_string" else pa.string())
-                  for i, h in enumerate(header)]
-        pq.write_table(pa.schema(fields).empty_table(), out)
-    else:
-        writer.close()
+    """Write record batches as parquet with the original column names (all text)."""
+    fields = [pa.field(h, pa.large_string() if types and types[i] == "large_string" else pa.string())
+              for i, h in enumerate(header)]
+    schema = pa.schema(fields)
+    n = 0
+    with pq.ParquetWriter(out, schema, compression="zstd") as writer:
+        for batch in batches:
+            arrays = [batch.column(i).cast(f.type) for i, f in enumerate(fields)]
+            writer.write_batch(pa.RecordBatch.from_arrays(arrays, schema=schema))
+            n += batch.num_rows
     return n

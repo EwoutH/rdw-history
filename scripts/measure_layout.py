@@ -82,11 +82,12 @@ def measure(st: Store, repeat: int) -> dict:
         few = FEW[ds]
         hit, total = row_groups(files, few)
         widest = max(srcs, key=lambda s: len(s["columns"]))
-        state = st._state(ds, len(srcs) - 1, few, strict=False)
+        states = [st._col_state(ds, c, len(srcs) - 1, strict=False) for c in few]
+        state_q = " UNION ALL ".join(f"SELECT count(*) FROM {x}" for x in states if x)
         out[ds] = {
             "event_bytes": sum(f.stat().st_size for f in files),
             "row_groups_read_3_cols": f"{hit}/{total}",
-            "t_state_3_cols_s": timed(lambda: st.con.sql(f"SELECT count(*) FROM {state}").fetchall(), repeat),
+            "t_state_3_cols_s": timed(lambda: st.con.sql(state_q).fetchall(), repeat),
             "t_decode_widest_s": timed(lambda: st.content_sha256(widest["id"]), repeat),
             "widest": widest["id"],
         }

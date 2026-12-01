@@ -23,6 +23,7 @@ import datetime as dt
 import json
 import shutil
 import tempfile
+from collections.abc import Iterator
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -32,7 +33,7 @@ import pyarrow.parquet as pq
 
 from .checks import check
 from .columns import DATASETS, KEYS, OCCURRENCE_ORDER, STORE_KEYS, canonical, column_order
-from .content import content_sha256, write_csv, write_parquet
+from .content import BATCH, content_sha256, query_batches, write_csv, write_parquet
 from .derived import detect, lit, q, rule_sql
 from .readers import Staged, stage, staged_rel
 
@@ -71,13 +72,7 @@ def source_sql(rel: str, ds: str, cmap: dict[str, str], sample: int | None = Non
     return f"(SELECT *{extra} FROM {rel}{where})", cmap
 
 
-STRUCT_VS = "{'v': vs}"
 KEY_TYPES = {"kenteken": "VARCHAR", "brandstof_omschrijving": "VARCHAR", "occurrence": "UTINYINT"}
-
-
-def _pivot(tall: str, cols: list[str], value: str) -> str:
-    """Wide relation key_id, cols from a tall relation (key_id, col, ...) with one row per (key_id, col)."""
-    return f"(PIVOT {tall} ON col IN ({', '.join(lit(c) for c in cols)}) USING first({value}) GROUP BY key_id)"
 
 
 class StoreError(Exception):
@@ -109,8 +104,7 @@ def file_snapshot_date(path: Path, ds: str, download_date: str | None, work: Pat
 
 class Store:
     def __init__(self, root: Path, *, sample: int | None = None, work: Path | None = None,
-                 staging: Path | None = None, memory_limit: str | None = None,
-                 event_sort: tuple[str, str] = EVENT_SORT):
+                 staging: Path | None = None, memory_limit: str | None = None):
         self.root = Path(root)
         self.root.mkdir(parents=True, exist_ok=True)
         meta = self.root / "store.json"
@@ -127,7 +121,6 @@ class Store:
         self.work = Path(work) if work else self.root.parent / (self.root.name + ".work")
         self.work.mkdir(parents=True, exist_ok=True)
         self.staging = Path(staging) if staging else self.work
-        self.event_sort = event_sort
         self.con = duckdb.connect()
         tmp = self.work / "duckdb_tmp"
         tmp.mkdir(exist_ok=True)
@@ -219,23 +212,27 @@ class Store:
         tmp.replace(out)
 
     def _write_events(self, query: str, out: Path) -> None:
-        """Write an event table sorted by the event order, in row groups of EVENT_ROW_GROUP rows."""
+        """Write an event table (sorted here by col, key_id)."""
         out.parent.mkdir(parents=True, exist_ok=True)
         self._backup(out)
         tmp = out.with_name(out.name + ".tmp")
-        order = ", ".join(self.event_sort)
-        reader = self.con.sql(f"SELECT key_id::UINTEGER AS key_id, col, v FROM ({query}) ORDER BY {order}")             .to_arrow_reader(EVENT_ROW_GROUP)
-        with pq.ParquetWriter(tmp, EVENT_SCHEMA, compression="zstd", use_dictionary=["col", "v"],
-                              column_encoding={"key_id": "DELTA_BINARY_PACKED"}) as w:
-            buf, n = [], 0
-            for batch in reader:
-                buf.append(batch.cast(EVENT_SCHEMA))
-                n += batch.num_rows
-                if n >= EVENT_ROW_GROUP:
-                    w.write_table(pa.Table.from_batches(buf), row_group_size=EVENT_ROW_GROUP)
-                    buf, n = [], 0
-            if buf:
-                w.write_table(pa.Table.from_batches(buf), row_group_size=EVENT_ROW_GROUP)
+        with _EventWriter(tmp) as w:
+            for batch in query_batches(self.con, f"SELECT key_id, col, v FROM ({query}) ORDER BY col, key_id"):
+                w.write(batch)
+        tmp.replace(out)
+
+    def _write_batches(self, batches: Iterator[pa.RecordBatch], out: Path) -> None:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        self._backup(out)
+        tmp = out.with_name(out.name + ".tmp")
+        writer = None
+        for b in batches:
+            if writer is None:
+                writer = pq.ParquetWriter(tmp, b.schema, compression="zstd")
+            writer.write_batch(b, row_group_size=ROW_GROUP)
+        if writer is None:
+            raise StoreError(f"nothing to write to {out.name}")
+        writer.close()
         tmp.replace(out)
 
     @contextmanager
@@ -255,6 +252,14 @@ class Store:
             self._tx = None
             shutil.rmtree(backup, ignore_errors=True)
 
+    @contextmanager
+    def _scratch(self):
+        d = Path(tempfile.mkdtemp(dir=self.work, prefix="scratch-"))
+        try:
+            yield d
+        finally:
+            shutil.rmtree(d, ignore_errors=True)
+
     # --- reading pieces ------------------------------------------------------------------------
 
     def _key_join(self, ds: str, a: str, b: str) -> str:
@@ -266,23 +271,32 @@ class Store:
 
     def _members(self, ds: str, pos: int) -> str:
         """Keys in the source at (0-based) position pos."""
-        return f"(SELECT key_id FROM read_parquet({_path(self._membership(ds))}) WHERE substr(bits, {pos + 1}, 1) = '1')"
+        return (f"(SELECT key_id FROM read_parquet({_path(self._membership(ds))}) "
+                f"WHERE substr(bits, {pos + 1}, 1) = '1')")
 
-    def _state(self, ds: str, upto: int, cols: list[str], strict: bool) -> str:
-        """Wide relation key_id, cols: the value of each column as of the source at position `upto`
-        (strict: before it), for every key with at least one event."""
-        srcs = self.sources(ds)
+    @staticmethod
+    def _observes(s: dict, c: str) -> bool:
+        return (c not in s["derived"] and c not in STORE_KEYS[s["dataset"]]
+                and any(x["col"] == c for x in s["columns"]))
+
+    def _col_state(self, ds: str, c: str, upto: int, strict: bool, srcs: list[dict] | None = None) -> str | None:
+        """(key_id, v): the value of column c as of the source at position `upto` (strict: before it),
+        for every key with an event in c; None if there are none. Reads only c's row groups."""
+        srcs = self.sources(ds) if srcs is None else srcs
         last = upto if strict else upto + 1
-        parts = []
-        for i, s in enumerate(srcs[:last]):
-            p = self._events(ds, s["id"])
-            parts.append(f"SELECT key_id, col, v, {i} AS r FROM read_parquet({_path(p)}) "
-                         f"WHERE col IN ({', '.join(lit(c) for c in cols)})")
-        if not parts or not cols:
-            nulls = ", ".join(f"NULL::VARCHAR AS {q(c)}" for c in cols)
-            return f"(SELECT NULL::UINTEGER AS key_id{', ' + nulls if nulls else ''} WHERE false)"
-        tall = f"(SELECT key_id, col, arg_max_null(v, r) AS v FROM ({' UNION ALL '.join(parts)}) GROUP BY key_id, col)"
-        return _pivot(tall, cols, "v")
+        parts = [f"SELECT key_id, v, {i} AS r FROM read_parquet({_path(self._events(ds, s['id']))}) "
+                 f"WHERE col = {lit(c)}" for i, s in enumerate(srcs[:last]) if self._observes(s, c)]
+        if not parts:
+            return None
+        if len(parts) == 1:
+            return f"(SELECT key_id, v FROM ({parts[0]}))"
+        return f"(SELECT key_id, arg_max_null(v, r) AS v FROM ({' UNION ALL '.join(parts)}) GROUP BY key_id)"
+
+    def _dense(self, base: str, order: str, value: str, joins: str, out: Path) -> Path:
+        """Write one column `v` for every row of `base`, in `order`."""
+        self.con.sql(f"COPY (SELECT {value} AS v FROM {base} {joins} ORDER BY {order}) TO {_path(out)} "
+                     f"(FORMAT parquet, COMPRESSION zstd, ROW_GROUP_SIZE {ROW_GROUP})")
+        return out
 
     # --- add -----------------------------------------------------------------------------------
 
@@ -313,8 +327,8 @@ class Store:
             src = f"read_parquet({_path(sample_file)})"
         key_order = ", ".join(f"{cmap[k]} NULLS FIRST" for k in STORE_KEYS[dataset])
         sample_rows = self.con.sql(f"SELECT count(*) FROM {src}").fetchall()[0][0]
-        content, _ = content_sha256(self.con, f"SELECT {', '.join(s.cols)} FROM {src} ORDER BY {key_order}",
-                                    s.header)
+        content, _ = content_sha256(
+            query_batches(self.con, f"SELECT {', '.join(s.cols)} FROM {src} ORDER BY {key_order}"), s.header)
         rules = detect(self.con, src, {c: v for c, v in cmap.items() if c != "occurrence"}, sample_rows)
         line = {
             "id": sid, "dataset": dataset, "file": s.file, "bytes": s.bytes, "sha256": s.sha256,
@@ -343,12 +357,15 @@ class Store:
 
     def _encode(self, line: dict, src: str, cmap: dict[str, str]) -> list[str]:
         """Write the events, exceptions, keys, membership and latest for a new source.
-        Returns the ids of other sources whose events were changed."""
+        Returns the ids of other sources whose events were changed.
+
+        Everything is done one column at a time, so memory depends on the number of keys, not on
+        keys x columns."""
         ds, sid = line["dataset"], line["id"]
         con = self.con
         keys = STORE_KEYS[ds]
         rules = line["derived"]
-        observed = [c for c in cmap if c not in keys and c not in rules]
+        observed = sorted(c for c in cmap if c not in keys and c not in rules)
         olds = self.sources(ds)
         o = (line["snapshot_date"], sid)
         pos = sum((x["snapshot_date"], x["id"]) < o for x in olds)
@@ -366,84 +383,65 @@ class Store:
         sk = ", ".join(f"{cmap[k]} AS {k}" for k in keys)
         con.sql(f"""CREATE OR REPLACE TEMP TABLE keys_new AS
             WITH s AS (SELECT {sk} FROM {src}),
-                 n AS (SELECT * FROM s WHERE NOT EXISTS (SELECT 1 FROM keys_old o WHERE {self._key_join(ds, 'o', 's')}))
+                 n AS (SELECT * FROM s WHERE NOT EXISTS
+                       (SELECT 1 FROM keys_old o WHERE {self._key_join(ds, 'o', 's')}))
             SELECT ((SELECT coalesce(max(key_id) + 1, 0) FROM keys_old)
                     + row_number() OVER (ORDER BY {self._key_order(ds)}) - 1)::UINTEGER AS key_id, {kcols} FROM n""")
-        self._copy(f"SELECT * FROM keys_old UNION ALL SELECT * FROM keys_new", kp, "key_id")
+        self._copy("SELECT * FROM keys_old UNION ALL SELECT * FROM keys_new", kp, "key_id")
+        con.sql("DROP TABLE keys_old; DROP TABLE keys_new")
 
-        # the source with key ids, as a temp parquet file
+        # the source with key ids, sorted by key_id, as a temp parquet file
         allc = [c for c in cmap if c not in keys]
         tsel = ", ".join(f"s.{cmap[c]} AS {q(c)}" for c in allc)
         tfile = self.work / "t.parquet"
         on = " AND ".join(f"k.{k} = s.{cmap[k]}" if k == "kenteken" else f"k.{k} IS NOT DISTINCT FROM s.{cmap[k]}"
                           for k in keys)
         self._copy(f"SELECT k.key_id{', ' + tsel if tsel else ''} FROM {src} s "
-                   f"JOIN read_parquet({_path(kp)}) k ON {on}", tfile)
+                   f"JOIN read_parquet({_path(kp)}) k ON {on}", tfile, "key_id")
         t = f"read_parquet({_path(tfile)})"
 
-        # previous value of every observed (key, col)
-        if newest:
-            lp = self._latest(ds)
-            have = set(con.sql(f"SELECT * FROM read_parquet({_path(lp)}) LIMIT 0").columns) if lp.exists() else set()
-            sel = ", ".join(q(c) if c in have else f"NULL::VARCHAR AS {q(c)}" for c in observed)
-            prev = (f"(SELECT key_id{', ' + sel if sel else ''} FROM read_parquet({_path(lp)}))" if lp.exists()
-                    else self._state(ds, 0, observed, strict=True))
-        else:
-            prev = self._state(ds, pos, observed, strict=True)
-
-        # new events, with the previous value
-        joined = ", ".join(f"t.{q(c)} AS {q('n:' + c)}, p.{q(c)} AS {q('p:' + c)}" for c in observed)
-        branches = [f"SELECT key_id, {lit(c)} AS col, {q('n:' + c)} AS v, {q('p:' + c)} AS prev FROM j "
-                    f"WHERE {q('n:' + c)} IS DISTINCT FROM {q('p:' + c)}" for c in observed]
-        if branches:
-            con.sql(f"""CREATE OR REPLACE TEMP TABLE newev AS
-                WITH j AS MATERIALIZED (SELECT t.key_id, {joined} FROM {t} t LEFT JOIN {prev} p USING (key_id))
-                {' UNION ALL '.join(branches)}""")
-        else:
-            con.sql("CREATE OR REPLACE TEMP TABLE newev AS SELECT NULL::UINTEGER AS key_id, NULL::VARCHAR AS col, "
-                    "NULL::VARCHAR AS v, NULL::VARCHAR AS prev WHERE false")
-        self._write_events("SELECT key_id, col, v FROM newev", self._events(ds, sid))
-        line["events"] = con.sql("SELECT count(*) FROM newev").fetchall()[0][0]
+        # new events, column by column (which is also the order of the event file)
+        lp = self._latest(ds)
+        have = set(con.sql(f"SELECT * FROM read_parquet({_path(lp)}) LIMIT 0").columns) if lp.exists() else set()
+        if not newest:
+            con.sql("CREATE OR REPLACE TEMP TABLE pend (key_id UINTEGER, col VARCHAR, vs VARCHAR, vp VARCHAR)")
+        ep_new = self._events(ds, sid)
+        ep_new.parent.mkdir(parents=True, exist_ok=True)
+        self._backup(ep_new)
+        tmp_ev = ep_new.with_name(ep_new.name + ".tmp")
+        with _EventWriter(tmp_ev) as w:
+            for c in observed:
+                if newest:
+                    prev = f"(SELECT key_id, {q(c)} AS v FROM read_parquet({_path(lp)}))" if c in have else None
+                else:
+                    prev = self._col_state(ds, c, pos, strict=True, srcs=olds)
+                pv = "p.v" if prev else "NULL::VARCHAR"
+                pj = f"LEFT JOIN {prev} p USING (key_id)" if prev else ""
+                sel = (f"SELECT t.key_id, {lit(c)} AS col, t.{q(c)} AS v, {pv} AS prev "
+                       f"FROM (SELECT key_id, {q(c)} FROM {t}) t {pj} WHERE t.{q(c)} IS DISTINCT FROM {pv}")
+                if newest:
+                    for b in query_batches(con, f"{sel} ORDER BY t.key_id"):
+                        w.write(b)
+                else:
+                    con.sql(f"INSERT INTO pend SELECT key_id, col, v, prev FROM ({sel})")
+                    for b in query_batches(con, f"SELECT key_id, col, vs AS v FROM pend WHERE col = {lit(c)} "
+                                                f"ORDER BY key_id"):
+                        w.write(b)
+        tmp_ev.replace(ep_new)
+        line["events"] = w.total
 
         # exceptions to the derived-column rules
         exc = [f"SELECT key_id, {lit(c)} AS col, {q(c)} AS v FROM {t} "
                f"WHERE {q(c)} IS DISTINCT FROM {rule_sql(r, {k: q(k) for k in cmap})}" for c, r in rules.items()]
         if exc:
-            self._copy(" UNION ALL ".join(exc), self._exceptions(ds, sid), "key_id, col")
+            self._copy(" UNION ALL ".join(exc), self._exceptions(ds, sid), "col, key_id")
             line["exceptions"] = con.sql(
                 f"SELECT count(*) FROM read_parquet({_path(self._exceptions(ds, sid))})").fetchall()[0][0]
         else:
             line["exceptions"] = 0
 
-        # a middle insert: fix the events of the next observer of each (key, col) S changed
-        touched = []
-        con.sql("CREATE OR REPLACE TEMP TABLE pending AS SELECT key_id, col, v AS vs, prev AS vp FROM newev")
-        if not newest:
-            for i in range(pos, n_old):
-                tsrc = olds[i]
-                tcols = [x["col"] for x in tsrc["columns"]
-                         if x["col"] not in keys and x["col"] not in tsrc["derived"]]
-                if not tcols or con.sql("SELECT count(*) FROM pending").fetchall()[0][0] == 0:
-                    continue
-                ep = self._events(ds, tsrc["id"])
-                con.sql(f"""CREATE OR REPLACE TEMP TABLE hit AS
-                    SELECT p.*, e.key_id IS NOT NULL AS had, e.v AS vt
-                    FROM pending p
-                    JOIN {self._members(ds, i)} m USING (key_id)
-                    LEFT JOIN read_parquet({_path(ep)}) e USING (key_id, col)
-                    WHERE p.col IN ({', '.join(lit(c) for c in tcols)})""")
-                n_del = con.sql("SELECT count(*) FROM hit WHERE had AND vt IS NOT DISTINCT FROM vs").fetchall()[0][0]
-                n_add = con.sql("SELECT count(*) FROM hit WHERE NOT had AND vp IS DISTINCT FROM vs").fetchall()[0][0]
-                if n_del or n_add:
-                    self._write_events(f"""
-                        SELECT e.* FROM read_parquet({_path(ep)}) e
-                        WHERE NOT EXISTS (SELECT 1 FROM hit h WHERE h.had AND h.vt IS NOT DISTINCT FROM h.vs
-                                          AND h.key_id = e.key_id AND h.col = e.col)
-                        UNION ALL
-                        SELECT key_id, col, vp AS v FROM hit WHERE NOT had AND vp IS DISTINCT FROM vs""", ep)
-                    touched.append(tsrc["id"])
-                    self._adjust_count(tsrc["id"], n_add - n_del)
-                con.sql("DELETE FROM pending p WHERE EXISTS (SELECT 1 FROM hit h WHERE h.key_id = p.key_id AND h.col = p.col)")
+        # a middle insert: fix the events of the next observer of each (key, col) the source changed
+        touched = self._fix_next_observers(ds, olds, pos, observed) if not newest else []
 
         # membership: insert a bit at position pos
         mp = self._membership(ds)
@@ -459,9 +457,60 @@ class Store:
             LEFT JOIN {old_m} m USING (key_id)
             LEFT JOIN (SELECT key_id FROM {t}) t USING (key_id)""", mp, "key_id")
 
-        # latest: apply the changes that are now the last observation of their (key, col)
-        self._update_latest(ds, line, "pending", t if newest else None, observed)
+        # latest: the source's own values if it is the newest, else the changes no later source observes
+        self._update_latest(ds, line, t if newest else None, observed)
+        if not newest:
+            con.sql("DROP TABLE pend; DROP TABLE upd")
         tfile.unlink()
+        return touched
+
+    def _fix_next_observers(self, ds: str, olds: list[dict], pos: int, observed: list[str]) -> list[str]:
+        """After a middle insert at `pos` (new events in temp table pend): for each (key, col) the new
+        source changed, the next source that observes it gets an event (if it had none, and its value
+        now differs from the one before it) or loses one (if its event now repeats the new value).
+        (key, col)s no later source observes go to temp table upd: they are the new latest values."""
+        con = self.con
+        con.sql("CREATE OR REPLACE TEMP TABLE upd (key_id UINTEGER, col VARCHAR, vs VARCHAR)")
+        con.sql("CREATE OR REPLACE TEMP TABLE fix_del (i INTEGER, key_id UINTEGER, col VARCHAR)")
+        con.sql("CREATE OR REPLACE TEMP TABLE fix_add (i INTEGER, key_id UINTEGER, col VARCHAR, v VARCHAR)")
+        members: dict[int, str] = {}
+        for c in observed:
+            con.sql(f"CREATE OR REPLACE TEMP TABLE pc AS SELECT key_id, vs, vp FROM pend WHERE col = {lit(c)}")
+            for i in range(pos, len(olds)):
+                if not self._observes(olds[i], c):
+                    continue
+                if con.sql("SELECT count(*) FROM pc").fetchall()[0][0] == 0:
+                    break
+                if i not in members:
+                    members[i] = f"mem_{i}"
+                    con.sql(f"CREATE OR REPLACE TEMP TABLE mem_{i} AS {self._members(ds, i)}")
+                ep = self._events(ds, olds[i]["id"])
+                con.sql(f"""CREATE OR REPLACE TEMP TABLE hit AS
+                    SELECT p.*, e.key_id IS NOT NULL AS had, e.v AS vt
+                    FROM pc p JOIN {members[i]} USING (key_id)
+                    LEFT JOIN (SELECT key_id, v FROM read_parquet({_path(ep)}) WHERE col = {lit(c)}) e
+                    USING (key_id)""")
+                con.sql(f"INSERT INTO fix_del SELECT {i}, key_id, {lit(c)} FROM hit "
+                        f"WHERE had AND vt IS NOT DISTINCT FROM vs")
+                con.sql(f"INSERT INTO fix_add SELECT {i}, key_id, {lit(c)}, vp FROM hit "
+                        f"WHERE NOT had AND vp IS DISTINCT FROM vs")
+                con.sql("DELETE FROM pc WHERE key_id IN (SELECT key_id FROM hit)")
+            con.sql(f"INSERT INTO upd SELECT key_id, {lit(c)}, vs FROM pc")
+        touched = []
+        fixed = con.sql("SELECT DISTINCT i FROM (SELECT i FROM fix_del UNION ALL SELECT i FROM fix_add) ORDER BY i")
+        for (i,) in fixed.fetchall():
+            ep = self._events(ds, olds[i]["id"])
+            self._write_events(f"""
+                SELECT e.key_id, e.col, e.v FROM read_parquet({_path(ep)}) e
+                WHERE NOT EXISTS (SELECT 1 FROM fix_del d WHERE d.i = {i} AND d.key_id = e.key_id AND d.col = e.col)
+                UNION ALL SELECT key_id, col, v FROM fix_add WHERE i = {i}""", ep)
+            n_del = con.sql(f"SELECT count(*) FROM fix_del WHERE i = {i}").fetchall()[0][0]
+            n_add = con.sql(f"SELECT count(*) FROM fix_add WHERE i = {i}").fetchall()[0][0]
+            self._adjust_count(olds[i]["id"], n_add - n_del)
+            touched.append(olds[i]["id"])
+        con.sql("DROP TABLE IF EXISTS pc; DROP TABLE IF EXISTS hit; DROP TABLE fix_del; DROP TABLE fix_add")
+        for m in members.values():
+            con.sql(f"DROP TABLE {m}")
         return touched
 
     def _adjust_count(self, sid: str, delta: int) -> None:
@@ -471,10 +520,11 @@ class Store:
                 s["events"] += delta
         self._write_log(log)
 
-    def _update_latest(self, ds: str, line: dict, upd: str, newest: str | None = None,
-                       observed: list[str] | None = None) -> None:
-        """Rewrite latest from the old latest plus the new last values: for the newest source, its
-        own values (`newest`, wide, columns `observed`); otherwise `upd` (key_id, col, vs)."""
+    def _update_latest(self, ds: str, line: dict, newest: str | None, observed: list[str]) -> None:
+        """Rewrite latest, one column at a time, in key_id order. The new last values are the new
+        source's own values if it is the newest (`newest`: its table), else the rows of temp table
+        upd (key_id, col, vs)."""
+        con = self.con
         srcs = sorted(self.sources(ds) + [line], key=lambda s: (s["snapshot_date"], s["id"]))
         keys = STORE_KEYS[ds]
         allcols = set()
@@ -482,90 +532,108 @@ class Store:
             allcols |= {x["col"] for x in s["columns"] if x["col"] not in keys and x["col"] not in s["derived"]}
         cols = column_order(ds, allcols)
         lp = self._latest(ds)
-        have = set(self.con.sql(f"SELECT * FROM read_parquet({_path(lp)}) LIMIT 0").columns) if lp.exists() else set()
-        old = (f"read_parquet({_path(lp)})" if lp.exists() else "(SELECT NULL::UINTEGER AS key_id WHERE false)")
-        def old_val(c: str) -> str:
-            return "l." + q(c) if c in have else "NULL::VARCHAR"
-
-        if newest is not None:
-            obs = set(observed or [])
-            sel = ", ".join(f"CASE WHEN t.key_id IS NOT NULL THEN t.{q(c)} ELSE {old_val(c)} END AS {q(c)}"
-                            if c in obs else f"{old_val(c)} AS {q(c)}" for c in cols)
-            upd_join = f"LEFT JOIN {newest} t USING (key_id)"
-        else:
-            # updates are pivoted as structs, so that "set to null" differs from "not updated"
-            sel = ", ".join(f"CASE WHEN u.{q(c)} IS NOT NULL THEN u.{q(c)}.v ELSE {old_val(c)} END AS {q(c)}"
-                            for c in cols)
-            upd_join = f"LEFT JOIN {_pivot(upd, cols, STRUCT_VS)} u USING (key_id)" if cols else ""
+        have = set(con.sql(f"SELECT * FROM read_parquet({_path(lp)}) LIMIT 0").columns) if lp.exists() else set()
+        kfile = _path(self._keys(ds))
+        n = con.sql(f"SELECT count(*) FROM read_parquet({kfile})").fetchall()[0][0]
+        changed = set(observed) if newest else {r[0] for r in con.sql("SELECT DISTINCT col FROM upd").fetchall()}
         dates = _sql_list([s["snapshot_date"] for s in srcs])
         full = [i + 1 for i, s in enumerate(srcs) if s["scope"] == "full"]
         if full:
             f = full[-1]
-            alive = f"(substr(m.bits, {f}, 1) = '1' OR strpos(m.bits, '1') > {f})"
+            alive = f"(substr(bits, {f}, 1) = '1' OR strpos(bits, '1') > {f})"
         else:
-            alive = "strpos(m.bits, '1') > 0"
-        last = f"{dates}[length(m.bits) - strpos(reverse(m.bits), '1') + 1]::DATE"
-        self._copy(f"""
-            SELECT k.key_id, {', '.join('k.' + c for c in keys)}, {sel + ',' if sel else ''}
-                   {last} AS last_seen, {alive} AS alive
-            FROM read_parquet({_path(self._membership(ds))}) m
-            JOIN read_parquet({_path(self._keys(ds))}) k USING (key_id)
-            LEFT JOIN {old} l USING (key_id)
-            {upd_join}""",
-                   lp, "key_id")
+            alive = "strpos(bits, '1') > 0"
+        last = f"{dates}[length(bits) - strpos(reverse(bits), '1') + 1]::DATE"
+        with self._scratch() as d:
+            meta = d / "meta.parquet"
+            con.sql(f"COPY (SELECT {last} AS last_seen, {alive} AS alive "
+                    f"FROM read_parquet({_path(self._membership(ds))}) ORDER BY key_id) TO {_path(meta)} "
+                    f"(FORMAT parquet)")
+            streams = [(k, _Stream(self._keys(ds), k)) for k in ["key_id", *keys]]
+            for i, c in enumerate(cols):
+                if c in changed:
+                    u = (f"(SELECT key_id, {q(c)} AS v FROM {newest})" if newest
+                         else f"(SELECT key_id, vs AS v FROM upd WHERE col = {lit(c)})")
+                    old = (f"LEFT JOIN (SELECT key_id, {q(c)} AS ov FROM read_parquet({_path(lp)})) l USING (key_id)"
+                           if c in have else "")
+                    ov = "l.ov" if c in have else "NULL::VARCHAR"
+                    dense = self._dense(f"read_parquet({kfile}) k", "k.key_id",
+                                        f"CASE WHEN u.key_id IS NOT NULL THEN u.v ELSE {ov} END",
+                                        f"LEFT JOIN {u} u USING (key_id) {old}", d / f"c{i}.parquet")
+                    streams.append((c, _Stream(dense, "v")))
+                elif c in have:
+                    # unchanged: the old column, padded with nulls for the new keys (ids are dense)
+                    streams.append((c, _Stream(lp, c)))
+                else:
+                    streams.append((c, _Stream(None, c)))
+            streams += [("last_seen", _Stream(meta, "last_seen")), ("alive", _Stream(meta, "alive"))]
+            self._write_batches(_lockstep(streams, n), lp)
 
     # --- decode --------------------------------------------------------------------------------
 
-    def decode_sql(self, sid: str) -> tuple[str, list[str]]:
-        """SQL that yields the source's content (columns c0..cN in header order, rows sorted by key),
-        and its header."""
+    def decode(self, sid: str) -> tuple[Iterator[pa.RecordBatch], list[str]]:
+        """The source's content as record batches (columns in header order, rows sorted by key), and
+        its header. Each column is decoded on its own into a scratch file in output order; the batches
+        put them side by side."""
         s = self.source(sid)
+        return self._decode_batches(s), [x["header"] for x in s["columns"]]
+
+    def _decode_batches(self, s: dict) -> Iterator[pa.RecordBatch]:
         ds = s["dataset"]
         srcs = self.sources(ds)
-        pos = [x["id"] for x in srcs].index(sid)
+        pos = [x["id"] for x in srcs].index(s["id"])
         keys = STORE_KEYS[ds]
         rules = s["derived"]
         cols = [x["col"] for x in s["columns"]]
-        observed = [c for c in cols if c not in keys and c not in rules]
-        state = self._state(ds, pos, observed, strict=False)
-        ep = self._exceptions(ds, sid)
-        exc = ""
-        if rules and ep.exists():
-            piv = _pivot(f"read_parquet({_path(ep)})", list(rules), "{'v': v}")
-            exc = f" LEFT JOIN {piv} x USING (key_id)"
-        colsql = {k: f"k.{k}" for k in keys}
-        colsql |= {c: f"w.{q(c)}" for c in observed}
-        out = []
-        for i, c in enumerate(cols):
-            if c in rules:
-                gen = rule_sql(rules[c], colsql)
-                if exc:
-                    gen = f"CASE WHEN x.{q(c)} IS NOT NULL THEN x.{q(c)}.v ELSE {gen} END"
-                out.append(f"{gen} AS c{i}")
-            else:
-                out.append(f"{colsql[c]} AS c{i}")
-        sql = (f"SELECT {', '.join(out)} FROM {self._members(ds, pos)} m "
-               f"JOIN read_parquet({_path(self._keys(ds))}) k USING (key_id) "
-               f"LEFT JOIN {state} w USING (key_id){exc} "
-               f"ORDER BY {self._key_order(ds, 'k.')}")
-        return sql, [x["header"] for x in s["columns"]]
+        con = self.con
+        ep = self._exceptions(ds, s["id"])
+        with self._scratch() as d:
+            rank = d / "rank.parquet"
+            con.sql(f"""COPY (SELECT row_number() OVER (ORDER BY {self._key_order(ds, 'k.')}) AS rank, k.*
+                        FROM {self._members(ds, pos)} m JOIN read_parquet({_path(self._keys(ds))}) k USING (key_id)
+                        ORDER BY rank) TO {_path(rank)} (FORMAT parquet, ROW_GROUP_SIZE {ROW_GROUP})""")
+            n = con.sql(f"SELECT count(*) FROM read_parquet({_path(rank)})").fetchall()[0][0]
+            base = f"read_parquet({_path(rank)}) r"
+            streams = []
+            for i, c in enumerate(cols):
+                if c in keys:
+                    streams.append((c, _Stream(rank, c)))
+                elif c in rules:
+                    rule = rules[c]
+                    joins, b = "", "NULL::VARCHAR"
+                    st = self._col_state(ds, rule["from"], pos, strict=False, srcs=srcs) if "from" in rule else None
+                    if st:
+                        joins, b = f"LEFT JOIN {st} b USING (key_id)", "b.v"
+                    gen = rule_sql(rule, {rule.get("from", ""): b})
+                    if ep.exists():
+                        joins += (f" LEFT JOIN (SELECT key_id, v FROM read_parquet({_path(ep)}) "
+                                  f"WHERE col = {lit(c)}) x USING (key_id)")
+                        gen = f"CASE WHEN x.key_id IS NOT NULL THEN x.v ELSE {gen} END"
+                    dense = self._dense(base, "r.rank", gen, joins, d / f"c{i}.parquet")
+                    streams.append((c, _Stream(dense, "v")))
+                else:
+                    st = self._col_state(ds, c, pos, strict=False, srcs=srcs)
+                    dense = (self._dense(base, "r.rank", "s.v", f"LEFT JOIN {st} s USING (key_id)",
+                                         d / f"c{i}.parquet") if st else None)
+                    streams.append((c, _Stream(dense, "v")))
+            yield from _lockstep(streams, n)
 
     def content_sha256(self, sid: str) -> str:
-        sql, header = self.decode_sql(sid)
-        return content_sha256(self.con, sql, header)[0]
+        batches, header = self.decode(sid)
+        return content_sha256(batches, header)[0]
 
     def rebuild(self, sid: str, out: Path) -> Path:
         """Write a source as a file: CSV with its profile, parquet, or (for .sav) parquet."""
         s = self.source(sid)
-        sql, header = self.decode_sql(sid)
+        batches, header = self.decode(sid)
         out = Path(out)
         if s["format"] == "csv":
-            write_csv(self.con, sql, s["profile"], out)
+            write_csv(batches, s["profile"], out)
         elif s["format"] == "parquet":
             types = [c["type"] for c in s["profile"]["columns"]]
-            write_parquet(self.con, sql, header, out, types)
+            write_parquet(batches, header, out, types)
         else:
-            write_parquet(self.con, sql, header, out)
+            write_parquet(batches, header, out)
         return out
 
     def verify(self, sid: str, rebuild_dir: Path | None = None) -> dict:
@@ -580,10 +648,95 @@ class Store:
         cmap = {x["col"]: f"c{i}" for i, x in enumerate(s["columns"])}
         src, cmap = source_sql(staged_rel(self.con, st), ds, cmap)
         order = ", ".join(f"{cmap[k]} NULLS FIRST" for k in STORE_KEYS[ds])
-        got, _ = content_sha256(self.con, f"SELECT {', '.join(st.cols)} FROM {src} ORDER BY {order}",
-                                [x["header"] for x in s["columns"]])
+        got, _ = content_sha256(
+            query_batches(self.con, f"SELECT {', '.join(st.cols)} FROM {src} ORDER BY {order}"),
+            [x["header"] for x in s["columns"]])
         res = {"id": sid, "content_ok": got == s["content_sha256"], "file_identical": st.sha256 == s["sha256"],
                "bytes": st.bytes}
         if not rebuild_dir:
             shutil.rmtree(d, ignore_errors=True)
         return res
+
+
+class _EventWriter:
+    """Writes event batches to parquet in row groups of EVENT_ROW_GROUP rows."""
+
+    def __init__(self, path: Path):
+        self.w = pq.ParquetWriter(path, EVENT_SCHEMA, compression="zstd", use_dictionary=["col", "v"],
+                                  column_encoding={"key_id": "DELTA_BINARY_PACKED"})
+        self.buf: list[pa.RecordBatch] = []
+        self.n = 0
+        self.total = 0
+
+    def write(self, batch: pa.RecordBatch) -> None:
+        b = pa.RecordBatch.from_arrays([batch.column(f.name).cast(f.type) for f in EVENT_SCHEMA],
+                                       schema=EVENT_SCHEMA)
+        self.buf.append(b)
+        self.n += b.num_rows
+        self.total += b.num_rows
+        if self.n >= EVENT_ROW_GROUP:
+            self._flush()
+
+    def _flush(self) -> None:
+        if self.buf:
+            self.w.write_table(pa.Table.from_batches(self.buf), row_group_size=EVENT_ROW_GROUP)
+            self.buf, self.n = [], 0
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        self._flush()
+        self.w.close()
+
+
+class _Stream:
+    """One column of a parquet file, read in exact slices; nulls after the end of the file (or for
+    no file at all)."""
+
+    def __init__(self, path: Path | None, column: str):
+        self.pf = pq.ParquetFile(path) if path else None
+        self.it = self.pf.iter_batches(batch_size=BATCH, columns=[column]) if path else None
+        self.type = self.pf.schema_arrow.field(column).type if path else pa.string()
+        self.chunks: list[pa.Array] = []
+        self.have = 0
+
+    def take(self, n: int) -> pa.Array:
+        while self.it is not None and self.have < n:
+            b = next(self.it, None)
+            if b is None:
+                self.close()
+                break
+            self.chunks.append(b.column(0))
+            self.have += b.num_rows
+        if self.have < n:
+            self.chunks.append(pa.nulls(n - self.have, self.type))
+            self.have = n
+        arr = self.chunks[0] if len(self.chunks) == 1 else pa.concat_arrays(self.chunks)
+        if not len(arr):
+            return arr
+        out, rest = arr.slice(0, n), arr.slice(n)
+        self.chunks = [rest] if len(rest) else []
+        self.have = len(rest)
+        return out
+
+
+    def close(self) -> None:
+        self.it = None
+        if self.pf is not None:
+            self.pf.close()
+            self.pf = None
+
+
+def _lockstep(streams: list[tuple[str, _Stream]], n: int) -> Iterator[pa.RecordBatch]:
+    """Record batches of `n` rows in total, one column from each stream."""
+    names = [name for name, _ in streams]
+    done = 0
+    try:
+        while done < n:
+            k = min(BATCH, n - done)
+            yield pa.RecordBatch.from_arrays([s.take(k) for _, s in streams], names=names)
+            done += k
+    finally:
+        for _, s in streams:
+            s.close()
