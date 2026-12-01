@@ -1,0 +1,13 @@
+# Raw RDW files and build output stay out of git
+/data/
+/build/
+/store/
+*.csv
+*.sav
+*.parquet
+
+# Python
+__pycache__/
+*.egg-info/
+.venv/
+.pytest_cache/

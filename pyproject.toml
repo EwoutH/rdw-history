@@ -1,0 +1,24 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "rdwhist"
+version = "0.0.0"
+description = "History store for the RDW open datasets Gekentekende voertuigen and brandstof"
+readme = "README.md"
+requires-python = ">=3.12"
+dependencies = [
+    "duckdb",
+    "pyarrow",
+    "pyreadstat",
+]
+
+[project.optional-dependencies]
+test = ["pytest"]
+
+[project.scripts]
+rdwhist = "rdwhist.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/rdwhist"]
