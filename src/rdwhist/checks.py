@@ -22,7 +22,7 @@ def check(con: duckdb.DuckDBPyConnection, s: Staged, dataset: str, scope: str,
           api_rows: int | None = None) -> list[str]:
     """Raise CheckError if the source fails a check; return notes (unknown columns and the like)."""
     problems, notes = [], []
-    if s.nul_bytes:
+    if s.format == "csv" and s.nul_bytes:
         problems.append(f"{s.nul_bytes:,} NUL bytes, the first at offset {s.first_nul:,}")
         raise CheckError(s.file, problems)
 

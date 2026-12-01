@@ -1,0 +1,259 @@
+"""Encoder and decoder: lossless rebuilds, order independence, middle inserts, rollback."""
+
+from __future__ import annotations
+
+import datetime as dt
+import itertools
+import json
+import random
+from pathlib import Path
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+
+from rdwhist.checks import CheckError
+from rdwhist.columns import KEYS, canonical
+from rdwhist.readers import serialize_fields
+from rdwhist.store import Store, StoreError
+
+API = "https://opendata.rdw.nl/resource/3huj-srit.json"
+# (display header, canonical name) pool for voertuigen; some sources use the old header names
+V_COLS = [
+    ("Voertuigsoort", "voertuigsoort"),
+    ("Merk", "merk"),
+    ("Datum eerste afgifte Nederland", "datum_eerste_tenaamstelling_in_nederland"),
+    ("Datum eerste tenaamstelling in Nederland", "datum_eerste_tenaamstelling_in_nederland"),
+    ("Vervaldatum APK", "vervaldatum_apk"),
+    ("Vervaldatum APK DT", "vervaldatum_apk_dt"),
+    ("Datum tenaamstelling", "datum_tenaamstelling"),
+    ("Zuinigheidslabel", "zuinigheidslabel"),
+    ("Iets nieuws", "iets_nieuws"),
+    ("API Gekentekende_voertuigen_assen", "api_gekentekende_voertuigen_assen"),
+]
+B_COLS = [
+    ("Brandstof volgnummer", "brandstof_volgnummer"),
+    ("Emissieklasse", "emissiecode_omschrijving"),
+    ("Brandstof verbruik gecombineerd wltp", "brandstof_verbruik_gecombineerd_wltp"),
+]
+PROFILES = [
+    {"bom": True, "eol": "\n", "sep": ",", "quoting": "minimal"},
+    {"bom": False, "eol": "\r\n", "sep": ",", "quoting": "minimal"},
+    {"bom": False, "eol": "\n", "sep": ";", "quoting": "all_nonempty"},
+]
+
+
+def _date(rng: random.Random) -> str:
+    d = dt.date(2000, 1, 1) + dt.timedelta(days=rng.randrange(9000))
+    return d.strftime("%Y%m%d")
+
+
+def make_sources(tmp: Path, dataset: str, n: int, seed: int) -> list[dict]:
+    """Random sources of one dataset: keys come and go, values change, columns are added and
+    retired, some sources are partial. Rows are written sorted by key."""
+    rng = random.Random(seed)
+    plates = sorted({"".join(rng.choice("0123456789ABCDFGHJKL") for _ in range(6)) for _ in range(40)})
+    if dataset == "brandstof":
+        fuels = ["Benzine", "Diesel", "Elektriciteit", None]
+        universe = sorted({(p, f) for p in plates for f in rng.sample(fuels, rng.randint(1, 2))},
+                          key=lambda k: (k[0], (k[1] is not None, k[1] or "")))
+        pool = B_COLS
+    else:
+        universe = [(p,) for p in plates]
+        pool = V_COLS
+    state = {k: {} for k in universe}
+    out = []
+    for i in range(n):
+        date = (dt.date(2017, 1, 1) + dt.timedelta(days=200 * i + rng.choice([0, 0, 50]))).isoformat()
+        full = rng.random() < 0.6
+        keys = [k for k in universe if rng.random() < (0.85 if full else 0.3)]
+        names = [h for h in pool if rng.random() < 0.7]
+        canon_seen, cols = set(), []
+        for h, c in names:
+            if c not in canon_seen:
+                canon_seen.add(c)
+                cols.append((h, c))
+        if dataset == "voertuigen":
+            header = ["Kenteken"] + [h for h, _ in cols]
+        else:
+            header = ["Kenteken", "Brandstof omschrijving"] + [h for h, _ in cols]
+        rows = []
+        for k in keys:
+            st = state[k]
+            row = list(k)
+            for h, c in cols:
+                if c == "vervaldatum_apk_dt":
+                    continue
+                if c not in st or rng.random() < 0.3:
+                    st[c] = rng.choice([None, "", "x", "y", "Ja", "Nee", "1,5", 'a "q"', " sp ", _date(rng)]) \
+                        if c != "api_gekentekende_voertuigen_assen" else rng.choice([API] * 8 + [None, "other"])
+                row.append(st[c])
+            # the _dt column follows its date column, with a few exceptions
+            vals = dict(zip([c for _, c in cols if c != "vervaldatum_apk_dt"], row[len(k):]))
+            full_row = list(k)
+            for h, c in cols:
+                if c == "vervaldatum_apk_dt":
+                    base = vals.get("vervaldatum_apk")
+                    v = None
+                    if base and base.isdigit() and len(base) == 8:
+                        d = dt.datetime.strptime(base, "%Y%m%d")
+                        v = d.strftime("%m/%d/%Y 12:00:00 AM")
+                    if rng.random() < 0.1:
+                        v = rng.choice([None, "rommel"])
+                    full_row.append(v)
+                else:
+                    full_row.append(vals[c])
+            rows.append(full_row)
+        fmt = rng.choice(["csv", "csv", "csv", "parquet"])
+        f = tmp / f"{dataset}_{i}.{fmt}"
+        if fmt == "csv":
+            prof = rng.choice(PROFILES)
+            text = serialize_fields(header, prof["sep"], prof["quoting"] == "all_nonempty") + prof["eol"]
+            text += "".join(serialize_fields(r, prof["sep"], prof["quoting"] == "all_nonempty") + prof["eol"]
+                            for r in rows)
+            f.write_bytes((b"\xef\xbb\xbf" if prof["bom"] else b"") + text.encode("utf-8"))
+        else:
+            pq.write_table(pa.table({h: pa.array([r[j] for r in rows], pa.string())
+                                     for j, h in enumerate(header)}), f)
+        out.append({"path": f, "dataset": dataset, "snapshot_date": date, "tag": f"s{i}",
+                    "scope": "full" if full else "subset: random", "header": header, "rows": rows})
+    return out
+
+
+def build(root: Path, sources: list[dict], order: list[int], **kw) -> Store:
+    st = Store(root, **kw)
+    for i in order:
+        s = sources[i]
+        st.add(s["path"], s["dataset"], tag=s["tag"], scope=s["scope"], snapshot_date=s["snapshot_date"])
+    return st
+
+
+def canonical_store(st: Store) -> dict:
+    """Store content independent of key ids and insertion order."""
+    con = st.con
+    out = {"log": sorted((json.dumps({k: v for k, v in s.items()}, sort_keys=True) for s in st.log()))}
+    for ds in ("voertuigen", "brandstof"):
+        kp = st._keys(ds)
+        if not kp.exists():
+            continue
+        kc = ", ".join(f"k.{k}" for k in KEYS[ds])
+        ev = []
+        for s in st.sources(ds):
+            for row in con.sql(f"SELECT {kc}, e.col, e.v FROM '{st._events(ds, s['id'])}' e "
+                               f"JOIN '{kp}' k USING (key_id)").fetchall():
+                ev.append((s["id"],) + tuple(row))
+        out[ds + "_events"] = sorted(ev, key=repr)
+        ids = [s["id"] for s in st.sources(ds)]
+        mem = con.sql(f"SELECT {kc}, m.bits FROM '{st._membership(ds)}' m JOIN '{kp}' k USING (key_id)").fetchall()
+        out[ds + "_membership"] = sorted(((r[:-1], tuple(i for i, b in zip(ids, r[-1]) if b == "1")) for r in mem),
+                                         key=repr)
+        lat = con.sql(f"SELECT * EXCLUDE (key_id) FROM '{st._latest(ds)}'")
+        out[ds + "_latest"] = (lat.columns, sorted(lat.fetchall(), key=repr))
+    return out
+
+
+def reference_events(sources: list[dict], derived: dict[str, dict]) -> set:
+    """Events straight from the definition, in pure Python. `derived` maps source ids to the
+    columns the store derives by rule (those are not events)."""
+    srcs = sorted(sources, key=lambda s: (s["snapshot_date"], f"{s['dataset']}-{s['snapshot_date']}-{s['tag']}"))
+    last: dict = {}
+    events = set()
+    for s in srcs:
+        ds = s["dataset"]
+        sid = f"{ds}-{s['snapshot_date']}-{s['tag']}"
+        nk = len(KEYS[ds])
+        canon = [canonical(ds, h) for h in s["header"]]
+        for row in s["rows"]:
+            k = tuple(row[:nk])
+            for c, v in zip(canon[nk:], row[nk:]):
+                if c in derived[sid]:
+                    continue
+                if last.get((k, c)) != v:
+                    events.add((sid, k, c, v))
+                last[(k, c)] = v
+    return events
+
+
+@pytest.mark.parametrize("dataset,seed", [("voertuigen", 1), ("voertuigen", 2), ("brandstof", 3)])
+def test_roundtrip_and_reference(tmp_path, dataset, seed):
+    sources = make_sources(tmp_path, dataset, 6, seed)
+    st = build(tmp_path / "store", sources, list(range(len(sources))))
+    for s in st.sources(dataset):
+        r = st.verify(s["id"])
+        assert r["content_ok"], s["id"]
+        assert r["file_identical"] or s["format"] == "parquet", s["id"]
+    got = {(sid, tuple(rest[:-2]), rest[-2], rest[-1]) for (sid, *rest) in canonical_store(st)[dataset + "_events"]}
+    assert got == reference_events(sources, {s["id"]: s["derived"] for s in st.log()})
+    assert any(s["derived"] for s in st.log()) or dataset == "brandstof"
+
+
+@pytest.mark.parametrize("seed", [4, 5])
+def test_order_independence(tmp_path, seed):
+    sources = make_sources(tmp_path, "voertuigen", 5, seed) + make_sources(tmp_path / "..", "brandstof", 3, seed)
+    n = len(sources)
+    ref = canonical_store(build(tmp_path / "ref", sources, list(range(n))))
+    rng = random.Random(seed)
+    orders = [list(reversed(range(n)))] + [rng.sample(range(n), n) for _ in range(3)]
+    for j, order in enumerate(orders):
+        st = build(tmp_path / f"s{j}", sources, order)
+        assert canonical_store(st) == ref, order
+        for s in st.log():
+            assert st.content_sha256(s["id"]) == s["content_sha256"]
+
+
+def test_every_middle_position(tmp_path):
+    sources = make_sources(tmp_path, "voertuigen", 4, 7)
+    ref = canonical_store(build(tmp_path / "ref", sources, [0, 1, 2, 3]))
+    for j, perm in enumerate(itertools.permutations(range(4))):
+        if j % 3:
+            continue
+        assert canonical_store(build(tmp_path / f"p{j}", sources, list(perm))) == ref, perm
+
+
+def test_sample_store(tmp_path):
+    sources = make_sources(tmp_path, "voertuigen", 3, 8)
+    st = build(tmp_path / "store", sources, [2, 0, 1], sample=3)
+    for s in st.log():
+        assert s["sample"]["modulus"] == 3 and s["sample"]["rows"] < s["rows"]
+        assert st.verify(s["id"])["content_ok"]
+    with pytest.raises(StoreError, match="sample"):
+        Store(tmp_path / "store", sample=5)
+
+
+def test_rejected_source_leaves_store_unchanged(tmp_path, fixtures):
+    sources = make_sources(tmp_path, "voertuigen", 2, 9)
+    st = build(tmp_path / "store", sources, [0, 1])
+    before = {p: p.read_bytes() for p in st.files()}
+    with pytest.raises(CheckError, match="NUL"):
+        st.add(fixtures / "nul.csv", "voertuigen", snapshot_date="2030-01-01")
+    with pytest.raises(StoreError, match="already"):
+        st.add(sources[0]["path"], "voertuigen", tag="again", snapshot_date="2030-01-01")
+    # a failure in the middle of encoding rolls back
+    orig = st._update_latest
+    st._update_latest = lambda *a: (_ for _ in ()).throw(RuntimeError("boom"))
+    with pytest.raises(RuntimeError):
+        st.add(fixtures / "bom_lf.csv", "voertuigen", snapshot_date="2018-01-01")
+    st._update_latest = orig
+    assert {p: p.read_bytes() for p in st.files()} == before
+
+
+def test_latest_and_alive(tmp_path):
+    def write(name, rows):
+        p = tmp_path / name
+        p.write_text("Kenteken,Merk\n" + "".join(f"{k},{m}\n" for k, m in rows), "utf-8")
+        return p
+    st = Store(tmp_path / "store")
+    st.add(write("a.csv", [("AA", "x"), ("BB", "y")]), "voertuigen", snapshot_date="2020-01-01")
+    st.add(write("b.csv", [("AA", "x2"), ("CC", "z")]), "voertuigen", snapshot_date="2021-01-01")
+    st.add(write("c.csv", [("DD", "w"), ("BB", "y3")]), "voertuigen", snapshot_date="2022-01-01",
+           scope="subset: test")
+    st.add(write("d.csv", [("AA", "x0")]), "voertuigen", snapshot_date="2019-01-01", tag="old",
+           scope="subset: test")
+    rows = {r[0]: r[1:] for r in st.con.sql(
+        f"SELECT kenteken, merk, last_seen::VARCHAR, alive FROM '{st._latest('voertuigen')}'").fetchall()}
+    assert rows == {
+        "AA": ("x2", "2021-01-01", True),
+        "BB": ("y3", "2022-01-01", False),  # not in the latest full source; only seen before it
+        "CC": ("z", "2021-01-01", True),
+        "DD": ("w", "2022-01-01", True),  # first seen in a partial source after the latest full one
+    }
