@@ -282,3 +282,28 @@ def test_repeated_brandstof_key(tmp_path):
     rows = st.con.sql(f"SELECT kenteken, brandstof_omschrijving, occurrence, brandstof_volgnummer "
                       f"FROM '{st._latest('brandstof')}' ORDER BY ALL").fetchall()
     assert ("ZF557V", "LPG", 2, "3") in rows
+
+
+def test_jsonl_source_with_key_map(tmp_path):
+    """A SODA JSON source with the uploader's short keys, between two CSV sources."""
+    a = tmp_path / "a.csv"
+    a.write_text("Kenteken,Merk,Datum tenaamstelling,Vermogen massarijklaar\n01AB23,KIA,20250101,0.1\n"
+                 "02CD34,OPEL,20250102,0\n", "utf-8")
+    j = tmp_path / "j.jsonl"
+    j.write_text('{"i":"row-1","u":"2026-09-01T00:00:00.000Z","k":"01AB23","m":"KIA","d":"20260927","M":"0.10",'
+                 '"S":"2026-09-27T00:00:00.000"}\n{"i":"row-2","k":"02CD34","d":"20250102","M":"0.00"}\n', "utf-8")
+    c = tmp_path / "c.csv"
+    c.write_text("Kenteken,Merk,Datum tenaamstelling\n01AB23,KIA,20260930\n", "utf-8")
+    for order in ([a, j, c], [c, a, j]):
+        st = Store(tmp_path / f"s{order[0].stem}")
+        for p in order:
+            kw = {"key_map": "hf_flexan"} if p == j else {}
+            st.add(p, "voertuigen", download_date={"a": "2025-01-03", "j": "2026-09-29", "c": "2026-10-01"}[p.stem],
+                   scope="full" if p != c else "subset: test", **kw)
+        js = st.source("voertuigen-2026-09-27")
+        assert {x["header"]: x["col"] for x in js["columns"]} == {
+            "i": "soda_id", "u": "soda_updated_at", "k": "kenteken", "m": "merk", "d": "datum_tenaamstelling",
+            "M": "vermogen_massarijklaar", "S": "datum_tenaamstelling_dt"}
+        assert js["derived"]["datum_tenaamstelling_dt"]["format"] == "%Y-%m-%dT%H:%M:%S.000"
+        for s in st.log():
+            assert st.verify(s["id"])["content_ok"], s["id"]

@@ -98,3 +98,10 @@ def column_order(dataset: str, cols) -> list[str]:
     """Sort canonical names: API order first, then the others alphabetically."""
     pos = {f: i for i, (f, _) in enumerate(api_columns(dataset))}
     return sorted(cols, key=lambda c: (pos.get(c, len(pos)), c))
+
+
+@cache
+def key_map(name: str) -> dict[str, str]:
+    """A named map from a source's own column names to API field names (data/key_maps/<name>.json)."""
+    data = json.loads(resources.files("rdwhist").joinpath(f"data/key_maps/{name}.json").read_text("utf-8"))
+    return data["keys"]

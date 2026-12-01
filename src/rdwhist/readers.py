@@ -18,6 +18,9 @@ import hashlib
 import io
 import json
 import math
+import shutil
+import subprocess
+import zlib
 from dataclasses import asdict, dataclass, field
 from importlib.metadata import version
 from pathlib import Path
@@ -56,15 +59,86 @@ class Staged:
         return d
 
 
-def detect_format(path: Path) -> str:
-    suffix = path.suffix.lower()
-    if suffix in (".csv", ".txt"):
-        return "csv"
-    if suffix == ".parquet":
-        return "parquet"
-    if suffix == ".sav":
-        return "sav"
+def detect_format(path: Path) -> tuple[str, str | None]:
+    """(format, compression) from the file name."""
+    name = path.name.lower()
+    for ext, fmt in ((".csv", "csv"), (".txt", "csv"), (".jsonl", "jsonl"), (".ndjson", "jsonl"),
+                     (".parquet", "parquet"), (".sav", "sav")):
+        if name.endswith(ext):
+            return fmt, None
+        if name.endswith(ext + ".gz"):
+            return fmt, "gzip"
+    if name.endswith(".7z"):
+        return "jsonl", "7z"  # the only 7z source so far holds SODA JSON lines
     raise ValueError(f"unknown file format: {path.name}")
+
+
+def gunzip(src: Path, dst: Path) -> bool:
+    """Decompress a gzip file, keeping what can be read if it ends early. Returns whether the
+    stream was complete."""
+    d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    with open(src, "rb") as f, open(dst, "wb") as o:
+        while chunk := f.read(CHUNK):
+            while chunk:
+                o.write(d.decompress(chunk))
+                if d.eof and d.unused_data:  # next gzip member
+                    chunk = d.unused_data
+                    d = zlib.decompressobj(16 + zlib.MAX_WBITS)
+                else:
+                    chunk = b""
+        o.write(d.flush())
+    return d.eof
+
+
+def seven_zip() -> str:
+    for exe in ("7z", "7za", "C:/Program Files/7-Zip/7z.exe"):
+        found = shutil.which(exe)
+        if found:
+            return found
+    raise FileNotFoundError("7-Zip (7z) is needed to read .7z sources")
+
+
+def un7z(src: Path, dst: Path) -> str:
+    """Extract the single file in a 7z archive. Returns its name."""
+    exe = seven_zip()
+    listing = subprocess.run([exe, "l", "-slt", str(src)], capture_output=True, text=True, check=True).stdout
+    members = [line[7:] for line in listing.splitlines() if line.startswith("Path = ")][1:]
+    if len(members) != 1:
+        raise ValueError(f"{src.name}: expected one file in the archive, found {members}")
+    with open(dst, "wb") as o:
+        subprocess.run([exe, "e", "-so", str(src), members[0]], stdout=o, check=True, stderr=subprocess.DEVNULL)
+    return members[0]
+
+
+def _stage_jsonl(con: duckdb.DuckDBPyConnection, path: Path, out: Path) -> tuple[list[str], dict, int]:
+    """JSON lines with one flat object per row. Columns are the keys in the order of the first row,
+    then the other keys by name; a missing key is null; values as text (strings unquoted)."""
+    p = lit_path(path)
+    first = con.sql(f"SELECT json_keys(json) FROM read_ndjson_objects({p}) LIMIT 1").fetchall()[0][0]
+    keys = [r[0] for r in con.sql(f"SELECT DISTINCT unnest(json_keys(json)) FROM read_ndjson_objects({p})").fetchall()]
+    header = list(first) + sorted(set(keys) - set(first))
+    sel = ", ".join(f"json ->> {lit_path('$.' + json.dumps(k))} AS c{i}" for i, k in enumerate(header))
+    con.sql(f"COPY (SELECT {sel} FROM read_ndjson_objects({p})) TO {lit_path(out)} (FORMAT parquet, COMPRESSION zstd)")
+    rows = con.sql(f"SELECT count(*) FROM {lit_path(out)}").fetchall()[0][0]
+    return header, {"record_format": "ndjson", "keys_in_first_row": len(first)}, rows
+
+
+def _stage_parquet(path: Path, out: Path) -> int:
+    """Every column cast to text, by position (DuckDB would match names case-insensitively)."""
+    pf = pq.ParquetFile(path)
+    schema = pa.schema([(f"c{i}", pa.string()) for i in range(len(pf.schema_arrow))])
+    rows = 0
+    with pq.ParquetWriter(out, schema, compression="zstd") as w:
+        for b in pf.iter_batches(batch_size=200_000):
+            w.write_batch(pa.RecordBatch.from_arrays([b.column(i).cast(pa.string()) for i in range(b.num_columns)],
+                                                     schema=schema))
+            rows += b.num_rows
+    pf.close()
+    return rows
+
+
+def lit_path(p) -> str:
+    return "'" + str(p).replace("'", "''") + "'"
 
 
 def scan_bytes(path: Path) -> tuple[str, int, int | None]:
@@ -252,8 +326,12 @@ def _stage_sav(path: Path, out: Path) -> tuple[list[str], dict, int]:
 # --- staging ------------------------------------------------------------------------------------
 
 def reader_name(fmt: str) -> str:
+    if fmt == "parquet":
+        return f"pyarrow {pa.__version__}, cast to string"
     if fmt == "sav":
         return f"pyreadstat {version('pyreadstat')}, strings blank->null, numbers shortest repr"
+    if fmt == "jsonl":
+        return f"duckdb {duckdb.__version__}, json ->> as text"
     return f"duckdb {duckdb.__version__}, all varchar"
 
 
@@ -272,12 +350,21 @@ def stage(path: Path, work: Path, con: duckdb.DuckDBPyConnection | None = None) 
             if m["reader"] == reader_name(m["format"]):
                 return Staged(**m)
 
-    fmt = detect_format(path)
+    fmt, compression = detect_format(path)
     sha, nul, first_nul = scan_bytes(path)
     d = work / "staged" / sha[:16]
     d.mkdir(parents=True, exist_ok=True)
     out = d / "data.parquet"
     con = con or duckdb.connect()
+    original, extra = path, {}
+    if compression == "gzip":
+        path = d / ("unpacked." + fmt)
+        extra = {"compression": "gzip", "compressed_complete": gunzip(original, path)}
+    elif compression == "7z":
+        path = d / ("unpacked." + fmt)
+        extra = {"compression": "7z", "member": un7z(original, path)}
+    if compression and fmt == "csv":
+        _, nul, first_nul = scan_bytes(path)
     if fmt == "csv":
         prof = csv_profile(path)
         header = _parse(prof["header_line"], prof["sep"])[0]
@@ -293,12 +380,15 @@ def stage(path: Path, work: Path, con: duckdb.DuckDBPyConnection | None = None) 
         schema = pq.read_schema(path)
         header = schema.names
         prof = {"columns": [{"name": n, "type": str(t)} for n, t in zip(schema.names, schema.types)]}
-        p = str(path).replace("'", "''")
-        sel = ", ".join(f'CAST("{h.replace(chr(34), chr(34) * 2)}" AS VARCHAR) AS c{i}' for i, h in enumerate(header))
-        con.sql(f"COPY (SELECT {sel} FROM read_parquet('{p}')) TO '{out}' (FORMAT parquet, COMPRESSION zstd)")
-        rows = con.sql(f"SELECT count(*) FROM '{out}'").fetchall()[0][0]
+        rows = _stage_parquet(path, out)
+    elif fmt == "jsonl":
+        header, prof, rows = _stage_jsonl(con, path, out)
     else:
         header, prof, rows = _stage_sav(path, out)
+    if compression:
+        path.unlink()
+        prof = extra | prof
+    path = original
     s = Staged(path=out, file=path.name, bytes=st.st_size, sha256=sha, format=fmt, reader=reader_name(fmt),
                header=header, rows=rows, profile=prof, nul_bytes=nul, first_nul=first_nul)
     (d / "meta.json").write_text(json.dumps(s.meta(), ensure_ascii=False, indent=1), "utf-8")

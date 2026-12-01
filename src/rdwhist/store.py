@@ -33,6 +33,7 @@ import pyarrow.parquet as pq
 
 from .checks import check
 from .columns import DATASETS, KEYS, OCCURRENCE_ORDER, STORE_KEYS, canonical, column_order
+from .columns import key_map as columns_key_map
 from .content import BATCH, content_sha256, query_batches, write_csv, write_parquet
 from .derived import detect, lit, q, rule_sql
 from .readers import Staged, stage, staged_rel
@@ -302,13 +303,16 @@ class Store:
 
     def add(self, path: Path, dataset: str, *, tag: str | None = None, scope: str = "full",
             download_date: str | None = None, snapshot_date: str | None = None,
-            api_rows: int | None = None, notes: list[str] | None = None) -> dict:
-        """Read, check, encode and verify a source file. Returns its log line."""
+            api_rows: int | None = None, notes: list[str] | None = None,
+            key_map: str | None = None) -> dict:
+        """Read, check, encode and verify a source file. Returns its log line. `key_map` names a map
+        from the file's column names to API field names (for sources with renamed columns)."""
         if dataset not in DATASETS:
             raise StoreError(f"unknown dataset {dataset}")
         s = stage(Path(path), self.staging, self.con)
-        notes = list(notes or []) + check(self.con, s, dataset, scope, api_rows)
-        canon = [canonical(dataset, h) for h in s.header]
+        kmap = columns_key_map(key_map) if key_map else {}
+        notes = list(notes or []) + check(self.con, s, dataset, scope, api_rows, kmap)
+        canon = [canonical(dataset, kmap.get(h, h)) for h in s.header]
         cmap = {c: f"c{i}" for i, c in enumerate(canon)}
         rel = staged_rel(self.con, s)
         if snapshot_date is None:
@@ -337,6 +341,8 @@ class Store:
             "derived": rules, "rows": s.rows, "snapshot_date": snapshot_date, "download_date": download_date,
             "scope": scope, "content_sha256": content, "events": None, "exceptions": None, "notes": notes,
         }
+        if key_map:
+            line["key_map"] = key_map
         if self.sample:
             line["sample"] = {"modulus": self.sample, "rows": sample_rows}
         with self._transaction():

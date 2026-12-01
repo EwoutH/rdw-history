@@ -139,3 +139,46 @@ def test_content_sha256(con, fixtures, tmp_path):
     rows = [s.header] + [[v if v is not None else "\x00" for v in r] for r in cells(con, s)]
     expect = hashlib.sha256("".join("\x1f".join(r) + "\x1e" for r in rows).encode()).hexdigest()
     assert (h, n) == (expect, 3)
+
+
+def test_gzip(con, fixtures, tmp_path):
+    import gzip
+    data = gzip.compress(CSV_FIXTURES["crlf.csv"])
+    (fixtures / "whole.csv.gz").write_bytes(data)
+    (fixtures / "cut.csv.gz").write_bytes(data[:-30])  # an archived download that ends early
+    whole = stage(fixtures / "whole.csv.gz", tmp_path / "work", con)
+    plain = stage(fixtures / "crlf.csv", tmp_path / "work", con)
+    assert whole.profile["compression"] == "gzip" and whole.profile["compressed_complete"] is True
+    assert cells(con, whole) == cells(con, plain)
+    cut = stage(fixtures / "cut.csv.gz", tmp_path / "work", con)
+    assert cut.profile["compressed_complete"] is False and cut.rows < plain.rows + 1
+    with pytest.raises(CheckError, match="ends early|cut off"):
+        check(con, cut, "voertuigen", "full")
+    check(con, cut, "voertuigen", "truncated: test")
+
+
+JSONL = (
+    '{"i":"row-1","k":"01AB23","m":"KIA","d":"20260927","S":"2026-09-27T00:00:00.000"}\n'
+    '{"i":"row-2","k":"02CD34","d":"20260101","M":"0.10","S":"2026-01-01T00:00:00.000"}\n'
+)
+
+
+def test_jsonl(con, fixtures, tmp_path):
+    (fixtures / "api.jsonl").write_text(JSONL, "utf-8")
+    s = stage(fixtures / "api.jsonl", tmp_path / "work", con)
+    assert s.format == "jsonl" and s.header == ["i", "k", "m", "d", "S", "M"]
+    assert cells(con, s)[1] == ["row-2", "02CD34", None, "20260101", "2026-01-01T00:00:00.000", "0.10"]
+
+
+def test_7z(con, fixtures, tmp_path):
+    import subprocess
+    from rdwhist.readers import seven_zip
+    try:
+        exe = seven_zip()
+    except FileNotFoundError:
+        pytest.skip("no 7z")
+    (fixtures / "api.jsonl").write_text(JSONL, "utf-8")
+    subprocess.run([exe, "a", str(fixtures / "api.7z"), str(fixtures / "api.jsonl")], check=True,
+                   capture_output=True)
+    s = stage(fixtures / "api.7z", tmp_path / "work", con)
+    assert s.profile["compression"] == "7z" and s.profile["member"] == "api.jsonl" and s.rows == 2

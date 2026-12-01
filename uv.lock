@@ -350,7 +350,7 @@ requires-dist = [
     { name = "duckdb", specifier = "==2.0.1" },
     { name = "numpy" },
     { name = "pandas", marker = "extra == 'test'" },
-    { name = "pyarrow", specifier = ">=26" },
+    { name = "pyarrow", specifier = "==26.0.1" },
     { name = "pyreadstat", specifier = "==1.3.8" },
     { name = "pytest", marker = "extra == 'test'" },
 ]

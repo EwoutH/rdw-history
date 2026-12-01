@@ -57,7 +57,7 @@ def main() -> None:
         t0 = time.time()
         line = st.add(args.raw_dir / r["file"], r["dataset"], tag=r.get("tag"), scope=r["scope"],
                       download_date=r.get("download_date"), snapshot_date=pairs.get(r.get("pair")),
-                      notes=r.get("notes"))
+                      notes=r.get("notes"), key_map=r.get("key_map"))
         dt_s = round(time.time() - t0, 1)
         report["sources"].append({"id": line["id"], "add_s": dt_s, "rows": line["rows"],
                                   "sample_rows": line.get("sample", {}).get("rows"),

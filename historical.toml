@@ -128,3 +128,45 @@ file = "Gekentekende_voertuigen_brandstof/gekentekende_voertuigen_brandstof_2026
 download_date = "2026-10-15"
 pair = "Gekentekende_voertuigen/gekentekende_voertuigen_2026-10-15.parquet"
 scope = "full"
+
+# --- found by the snapshot search of 2026-12-01 (see explore/leads/FINDINGS_leads.md) ---
+
+[[source]]
+dataset = "voertuigen"
+file = "Gekentekende_voertuigen/Open_Data_RDW__Gekentekende_voertuigen_20230510_wayback.csv"
+tag = "wayback"
+download_date = "2023-05-10"
+scope = "truncated: the first 3.24M rows of the export, all vehicle kinds"
+notes = ["Internet Archive capture of the bulk export (web.archive.org/web/20230510075858/https://opendata.rdw.nl/api/views/m9d7-ebf2/rows.csv?accessType=DOWNLOAD). The capture stops just under 2 GiB, mid-row; rows are in export order, so absence means nothing."]
+
+[[source]]
+dataset = "voertuigen"
+file = "Gekentekende_voertuigen/Open_Data_RDW__Gekentekende_voertuigen_20240914.csv"
+download_date = "2024-09-14"
+scope = "full"
+notes = ["From Zenodo 13765581 (Matteo De Felice, CC-BY-4.0); MD5 matches the record."]
+
+[[source]]
+dataset = "brandstof"
+file = "Gekentekende_voertuigen_brandstof/Open_Data_RDW__Gekentekende_voertuigen_brandstof_20240914.csv"
+download_date = "2024-09-14"
+pair = "Gekentekende_voertuigen/Open_Data_RDW__Gekentekende_voertuigen_20240914.csv"
+scope = "full"
+notes = ["From Zenodo 13765581 (Matteo De Felice, CC-BY-4.0); MD5 matches the record. The first quoted field is on line 43,641."]
+
+[[source]]
+dataset = "voertuigen"
+file = "Gekentekende_voertuigen/Open_Data_RDW__Gekentekende_voertuigen_20260829_wayback.csv.gz"
+tag = "wayback"
+download_date = "2026-08-29"
+scope = "truncated: the first 2.41M rows of the export, all vehicle kinds"
+notes = ["Internet Archive capture of the bulk export (web.archive.org/web/20260829153234/https://opendata.rdw.nl/api/views/m9d7-ebf2/rows.csv?accessType=DOWNLOAD), stored as a gzip stream that ends early; rows in export order."]
+
+[[source]]
+dataset = "voertuigen"
+file = "Gekentekende_voertuigen/gekentekende_voertuigen_api_2026-09-29.7z"
+tag = "api"
+download_date = "2026-09-29"
+scope = "full"
+key_map = "hf_flexan"
+notes = ["SODA API JSON lines from Hugging Face Flexan/All-Dutch-Vehicles-compressed (SHA-256 matches; no licence stated, the data is CC0). Short keys mapped back with key map hf_flexan; system fields kept as soda_*. The uploader dropped the api_* columns; type_remsysteem_voertuig_code is absent because it is empty in every row. Notation differs from the CSV export: ISO _dt, numbers with a fixed number of decimals (0.10, 13.84200)."]

@@ -19,14 +19,14 @@ class CheckError(Exception):
 
 
 def check(con: duckdb.DuckDBPyConnection, s: Staged, dataset: str, scope: str,
-          api_rows: int | None = None) -> list[str]:
+          api_rows: int | None = None, key_map: dict[str, str] | None = None) -> list[str]:
     """Raise CheckError if the source fails a check; return notes (unknown columns and the like)."""
     problems, notes = [], []
     if s.format == "csv" and s.nul_bytes:
         problems.append(f"{s.nul_bytes:,} NUL bytes, the first at offset {s.first_nul:,}")
         raise CheckError(s.file, problems)
 
-    canon = [canonical(dataset, h) for h in s.header]
+    canon = [canonical(dataset, (key_map or {}).get(h, h)) for h in s.header]
     dup = [c for c, n in Counter(canon).items() if n > 1]
     if dup:
         problems.append(f"headers map to the same column: {dup}")
@@ -40,6 +40,8 @@ def check(con: duckdb.DuckDBPyConnection, s: Staged, dataset: str, scope: str,
         notes.append(f"unknown columns, stored under their own name: {unknown}")
 
     prof = s.profile
+    if prof.get("compressed_complete") is False and not scope.startswith("truncated"):
+        problems.append("the compressed file ends early; register the source with scope 'truncated: ...'")
     if s.format == "csv" and not prof.get("trailing_eol", True) and not scope.startswith("truncated"):
         problems.append(f"the last line is cut off ({prof['last_row_fields']} of {len(s.header)} fields); "
                         "register the source with scope 'truncated: ...' if that is known")
