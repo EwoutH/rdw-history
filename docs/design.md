@@ -96,7 +96,7 @@ The README shows the same queries in plain DuckDB SQL, so the store can be used 
 
 ## Monthly update (GitHub Actions)
 
-Workflow `monthly.yml`, run on manual dispatch and on a schedule of days 1–7 of each month at 05:17 Amsterdam time (CET/CEST), so the snapshots are dated at the end of the month. GitHub cron runs in UTC, so there are two schedules, `17 4 1-7 * *` (05:17 CET) and `17 3 1-7 * *` (05:17 CEST). A run continues only if `github.event.schedule` matches the Amsterdam UTC offset that day, so a delayed start still counts. Each run exits early if the month's release already exists, so days 2–7 act as retries. The odd minute avoids GitHub's busy top-of-the-hour slot.
+Workflow `monthly.yml`, on `cron: 17 4 1-7 * *` and on manual dispatch: 05:17 Amsterdam time in winter, 06:17 in summer, so the snapshots are dated at the end of the month. Each run exits early if the month's release already exists, so days 2–7 act as retries.
 
 1. Free disk space by removing the preinstalled toolchains, then log `df -h`.
 2. Download the latest release.
