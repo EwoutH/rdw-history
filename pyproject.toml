@@ -11,13 +11,17 @@ license-files = ["LICENSE"]
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "duckdb",
-    "pyarrow",
-    "pyreadstat",
+    "duckdb==2.0.1",
+    "pyarrow>=26",
+    "pyreadstat==1.3.8",
+    "numpy",
 ]
 
 [project.optional-dependencies]
-test = ["pytest"]
+test = [
+    "pandas",
+    "pytest",
+]
 
 [project.scripts]
 rdwhist = "rdwhist.cli:main"
