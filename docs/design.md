@@ -96,7 +96,7 @@ The README shows the same queries in plain DuckDB SQL, so the store can be used 
 
 ## Monthly update (GitHub Actions)
 
-Workflow `monthly.yml`, on `cron: 17 4 1-7 * *` and on manual dispatch: 05:17 Amsterdam time in winter, 06:17 in summer, so the snapshots are dated at the end of the month. Each run exits early if the month's release already exists, so days 2–7 act as retries.
+Workflow `monthly.yml`, on `cron: 17 4 1-4 * *` and on manual dispatch: 05:17 Amsterdam time in winter, 06:17 in summer, so the snapshots are dated at the end of the month. Each run exits early if the month's release already exists, so days 2–4 act as retries.
 
 1. Free disk space by removing the preinstalled toolchains, then log `df -h`.
 2. Download the latest release.
