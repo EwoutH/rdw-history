@@ -72,9 +72,12 @@ Voertuigen: `kenteken`, unique in every source (a duplicate is rejected). Brands
 
 `rdwhist add <file> [--scope …] [--tag …]`:
 
-1. **Read** the file with the pinned reader, all columns as text, into a staged parquet copy with positional column names (`c0`, `c1`, …), so any header survives. Record the format profile, size, SHA-256 and row count. The readers are pinned in `pyproject.toml` (DuckDB 2.0.1, pyreadstat 1.3.8), because their output defines the content:
+1. **Read** the file with the pinned reader, all columns as text, into a staged parquet copy with positional column names (`c0`, `c1`, …), so any header survives. Record the format profile, size, SHA-256 and row count. The readers are pinned in `pyproject.toml` (DuckDB 2.0.1, pyarrow 26.0.1, pyreadstat 1.3.8), because their output defines the content:
    - CSV: DuckDB `read_csv` with explicit options (separator from the profile, `"` as quote and escape, no type detection). An unquoted empty field is null, a quoted empty field (`""`) is the empty string. Whitespace is kept.
-   - Parquet: DuckDB, every column cast to text.
+   - Parquet: pyarrow, every column cast to text, by position (DuckDB matches column names case-insensitively, so a file with both `m` and `M` would read `m` twice).
+   - JSON lines (SODA API exports): DuckDB, one column per key, `json ->> key` as text (strings unquoted); a missing key is null. Columns are the keys of the first row, then the other keys by name. A JSON source is rebuilt as parquet.
+   - Compressed files: `.gz` is decompressed first, as far as the stream goes; a stream that ends early is recorded (`"compressed_complete": false`) and the source must be registered as truncated. `.7z` holds one file, extracted with the 7-Zip command line. The SHA-256 is of the compressed file.
+   - Renamed columns: a source can name a key map (`data/key_maps/<name>.json`) from its own column names to API field names, e.g. `hf_flexan` for the short JSON keys of the Hugging Face upload. The SODA system fields `:id`, `:version`, `:created_at` and `:updated_at` are kept as `soda_id`, `soda_version`, `soda_created_at` and `soda_updated_at`.
    - .sav: pyreadstat. Strings that are empty or only spaces are null; numbers are written in the shortest form that reads back as the same double, without a trailing `.0` (`1.968`, `499`).
 2. **Check** the file and reject it if any of these fail:
    - a CSV contains NUL bytes (parquet and .sav files contain them by nature);
@@ -83,7 +86,7 @@ Voertuigen: `kenteken`, unique in every source (a duplicate is rejected). Brands
    - for a source registered as `full`, the row count is more than 0.5% below the API count;
    - a kenteken is empty, or the key is not unique.
 3. **Map** headers to canonical columns and check the derived-column rules. A `*_dt` column gets the `date_dt` rule if its date column is in the source and one of the known notations matches more than half of a sample of 5,000 filled rows. An `api_*` column gets the `constant` rule if one value fills at least half the rows. Cells where a rule fails become exceptions.
-4. **Encode.** If the source is the newest, compare it with `latest` and write one events file (the fast path). Otherwise use the middle insert. Then update `keys`, `membership` and `latest`.
+4. **Encode.** If the source is the newest, compare it with `latest` and write one events file (the fast path). Otherwise use the middle insert. Then update `keys`, `membership` and `latest`. Everything runs one column at a time (see [Scaling](#scaling)).
 5. **Verify.** Decode the source from the store and compare its `content_sha256`; after a middle insert, also every source whose events changed. If anything fails, every store file written by this add is restored.
 
 ## Rebuild
@@ -94,7 +97,22 @@ Voertuigen: `kenteken`, unique in every source (a duplicate is rejected). Brands
 2. take the latest event with order ≤ *o*, and the derived columns from their rules plus exceptions;
 3. rename to the original header and write the file with the profile: CSV with the same BOM, header line, line endings, separator and quoting, or parquet with the same column names and string types. A .sav source is written as parquet.
 
-`rdwhist verify` rebuilds a source, reads the file back with the reader and compares its `content_sha256`. A CSV source whose rows were sorted by key (brandstof 2023, the test fixtures) comes back byte for byte; the cut-off last row of a truncated file comes back as a complete row with empty fields.
+`rdwhist verify` rebuilds a source, reads the file back with the reader and compares its `content_sha256`. A CSV source whose rows were sorted by the store key comes back byte for byte (the test fixtures). No historical file does: brandstof 2023 is sorted by kenteken only, and a vehicle's fuels are in volgnummer order rather than by description. The cut-off last row of a truncated file comes back as a complete row with empty fields.
+
+## Scaling
+
+No query works on keys × columns at once. The state of a column (its latest event up to a source) is one aggregate over that column's events only; the `(col, key_id)` sort lets parquet skip the other columns' row groups. Decoding a source writes, per column, a dense single-column file in output order (kenteken order, from a rank table of the source's keys), and then reads all of them side by side in Arrow batches. `latest` is rebuilt the same way in key_id order (ids are dense), copying the unchanged columns straight from the old file. New events and the fix-ups of a middle insert are also computed per column. Memory then depends on the number of keys, not keys × columns, and no wide join or sort is needed.
+
+Measured on full sources alone in an empty store (every filled cell is an event), DuckDB limited to 12 GB, 20 threads:
+
+| Source | Rows × columns | Events | Add (incl. decode check) | Verify (rebuild, re-read) | Peak memory |
+|---|---|---|---|---|---|
+| brandstof 2023 | 14.3M × 36 | 138M | 5.3 min | 9.3 min | 11.2 GiB |
+| voertuigen 2022 | 14.8M × 90 | 636M | 20 min | 14 min | 16.0 GiB |
+
+The process peaks 3–4 GiB above the DuckDB limit (Arrow batches, Python), so a 16 GB GitHub runner needs a lower limit; see step 6.
+
+The first version grouped all events by (key, column) and pivoted them in one query; on brandstof 2023 that ran over 20 minutes at 21 GB and was stopped.
 
 ## Queries
 
@@ -125,7 +143,7 @@ Workflow `monthly.yml`, on `cron: 17 4 1-4 * *` and on manual dispatch: 05:17 Am
 7. Commit the new `sources.jsonl` lines to `main` through the GitHub API, so the commit is signed by GitHub. The release is authoritative. If this commit fails, the next run restores it from the release.
 8. Prune old releases (see below).
 
-Every release contains the complete store. A user needs one release, and any later release holds everything an earlier one does. Retention: keep the first release of each year and the 3 most recent releases; delete the others, with their tags. The recent ones allow a rollback if a release turns out to be wrong; the yearly ones are fixed reference points that can be cited. Release assets are flat, so files are named `<dataset>__<table>[__<source>].parquet`. Every file stays below the 2 GiB asset limit: the largest event file is the 2017 base at ~0.7 GB, and `latest` for voertuigen is ~1 GB. A release is about 3.5 GB.
+Every release contains the complete store. A user needs one release, and any later release holds everything an earlier one does. Retention: keep the first release of each year and the 3 most recent releases; delete the others, with their tags. The recent ones allow a rollback if a release turns out to be wrong; the yearly ones are fixed reference points that can be cited. Release assets are flat, so files are named `<dataset>__<table>[__<source>].parquet`. Every file stays below the 2 GiB asset limit: the largest event file is the first full voertuigen source at ~0.5 GB (measured: 2022 alone, 461 MB), and `latest` for voertuigen is ~0.6–1 GB. A release is about 4.7 GB, estimated from the 1% sample of all 23 historical sources; 0.43 GB of that is `soda_id` and `soda_version` of the SODA JSON source (one random string per row).
 
 Workflow `check.yml`, on push and PR: run the tests on small synthetic fixtures and check `sources.jsonl` against its schema.
 
@@ -144,13 +162,15 @@ Raw files and caches are not in git. The repo commits use the KiM identity.
 
 ## Build order
 
+Status (2026-12-01): steps 1–3 done; the 1% sample of all 23 sources (`scripts/build_historical.py --sample 100`) decodes exactly, and chronological, reversed and shuffled builds give the same store (`scripts/compare_stores.py`). Next: step 4.
+
 1. Set up the repo, with this plan as `docs/design.md`.
 2. Readers, profile, checks and derived-column rules, with tests on fixtures for every format variant (BOM, CRLF, `;` with quoting, Dutch numbers, the truncated last line, .sav).
 3. Encoder and decoder, starting from the prototype in `explore/design/e5_store.py`. Tests: lossless rebuilds, shuffled insertion order giving the same content, middle inserts. Then run them on the 1% sample of all 18 sources.
    - Measure: sort events by `(col, key_id)` instead of `(key_id, col)`, so parquet statistics can skip row groups when only a few columns are needed. Pick whichever gives the better balance of size and query speed.
-4. First make decoding scale: on the full brandstof 2023 file alone (14.3M rows) the add took ~8 min, but the verify decode, one aggregate and pivot over all events at once, ran for over 20 min, spilling, at ~21 GB RAM (GitHub runners have 16 GB). Decode per column or per key bucket so memory stays bounded. Add the sources found since (2024-09-14 bulk CSVs, SODA JSON 2026-09-28, two Wayback captures), which need gzip and 7z/JSON readers. Download the brandstof file again (the 2026-11-30 copy is broken). Build the full store locally from the 18 historical sources, rebuild every source, and check every `content_sha256`.
+4. Download the brandstof file again (the 2026-11-30 copy is broken). Build the full store locally from the 23 historical sources in `historical.toml`, rebuild every source, and check every `content_sha256`. Done before this step: decoding now runs per column and fits in memory (see [Scaling](#scaling)); the five sources found by the snapshot search are registered and pass on the 1% sample. A full build in order takes roughly 23 × (20 min add + 14 min verify) for voertuigen-sized sources, so run it overnight or verify only at the end.
 5. Write the query functions and the README, then publish the first release `store-2026-12-xx` after your review.
-6. Write the monthly workflow and run it once by hand to measure disk space, memory and run time.
+6. Write the monthly workflow and run it once by hand to measure disk space, memory and run time. The full-size tests peaked at 16 GiB with DuckDB limited to 12 GB; on a 16 GB runner, set the limit to ~8 GB and check the peak (the excess is Arrow batches and the sorted source for the content hash).
 
 ## Settled points
 
