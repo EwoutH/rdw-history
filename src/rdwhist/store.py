@@ -405,14 +405,15 @@ class Store:
         self._copy("SELECT * FROM keys_old UNION ALL SELECT * FROM keys_new", kp, "key_id")
         con.sql("DROP TABLE keys_old; DROP TABLE keys_new")
 
-        # the source with key ids, sorted by key_id, as a temp parquet file
+        # the source with key ids, as a temp parquet file. Not sorted: every query on it sorts or
+        # joins one column at a time, and a sort of the whole source is a keys x columns operation.
         allc = [c for c in cmap if c not in keys]
         tsel = ", ".join(f"s.{cmap[c]} AS {q(c)}" for c in allc)
         tfile = self.work / "t.parquet"
         on = " AND ".join(f"k.{k} = s.{cmap[k]}" if k == "kenteken" else f"k.{k} IS NOT DISTINCT FROM s.{cmap[k]}"
                           for k in keys)
         self._copy(f"SELECT k.key_id{', ' + tsel if tsel else ''} FROM {src} s "
-                   f"JOIN read_parquet({_path(kp)}) k ON {on}", tfile, "key_id")
+                   f"JOIN read_parquet({_path(kp)}) k ON {on}", tfile)
         t = f"read_parquet({_path(tfile)})"
 
         # new events, column by column (which is also the order of the event file)
