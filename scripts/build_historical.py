@@ -1,0 +1,91 @@
+"""Build a store from the historical sources in historical.toml, then rebuild and verify every source.
+
+Usage:
+    python scripts/build_historical.py --raw-dir <RDW folder> --store build/sample100 --sample 100
+        [--order chrono|reverse|shuffle:<seed>] [--report report.json] [--memory-limit 12GB]
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import random
+import sys
+import time
+import tomllib
+from pathlib import Path
+
+from rdwhist.store import Store, file_snapshot_date
+
+ROOT = Path(__file__).resolve().parent.parent
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--raw-dir", type=Path, required=True)
+    ap.add_argument("--store", type=Path, required=True)
+    ap.add_argument("--sample", type=int)
+    ap.add_argument("--order", default="chrono")
+    ap.add_argument("--report", type=Path)
+    ap.add_argument("--memory-limit")
+    ap.add_argument("--staging", type=Path, default=ROOT / "build" / "staging",
+                    help="cache of staged source files, shared between builds")
+    ap.add_argument("--registry", type=Path, default=ROOT / "historical.toml")
+    ap.add_argument("--no-verify", action="store_true")
+    args = ap.parse_args()
+
+    reg = tomllib.loads(args.registry.read_text("utf-8"))["source"]
+    st = Store(args.store, sample=args.sample, memory_limit=args.memory_limit, staging=args.staging)
+    report = {"store": str(args.store), "sample": args.sample, "order": args.order, "sources": [], "verify": []}
+
+    # snapshot dates of the voertuigen files that brandstof sources are paired with
+    pairs = {}
+    for r in reg:
+        if "pair" in r and r["pair"] not in pairs:
+            pv = next(x for x in reg if x["file"] == r["pair"])
+            pairs[r["pair"]] = file_snapshot_date(args.raw_dir / pv["file"], "voertuigen", pv.get("download_date"),
+                                                  args.staging)
+    order = list(range(len(reg)))
+    if args.order == "reverse":
+        order.reverse()
+    elif args.order.startswith("shuffle:"):
+        random.Random(int(args.order.split(":")[1])).shuffle(order)
+
+    t_all = time.time()
+    for i in order:
+        r = reg[i]
+        t0 = time.time()
+        line = st.add(args.raw_dir / r["file"], r["dataset"], tag=r.get("tag"), scope=r["scope"],
+                      download_date=r.get("download_date"), snapshot_date=pairs.get(r.get("pair")),
+                      notes=r.get("notes"))
+        dt_s = round(time.time() - t0, 1)
+        report["sources"].append({"id": line["id"], "add_s": dt_s, "rows": line["rows"],
+                                  "sample_rows": line.get("sample", {}).get("rows"),
+                                  "events": line["events"], "exceptions": line["exceptions"],
+                                  "derived": sorted(line["derived"])})
+        print(f"{dt_s:7.1f}s  {line['id']:42} {line['rows']:>11,} rows  {line['events']:>10,} events  "
+              f"{line['exceptions']:>6,} exc", flush=True)
+    report["add_total_s"] = round(time.time() - t_all, 1)
+
+    if not args.no_verify:
+        for s in st.log():
+            t0 = time.time()
+            res = st.verify(s["id"])
+            res["verify_s"] = round(time.time() - t0, 1)
+            report["verify"].append(res)
+            print(f"{res['verify_s']:7.1f}s  verify {s['id']:42} content_ok={res['content_ok']} "
+                  f"file_identical={res['file_identical']}", flush=True)
+
+    files = {str(p.relative_to(st.root)).replace("\\", "/"): p.stat().st_size for p in st.files()}
+    report["files"] = files
+    report["log"] = st.log()
+    if args.report:
+        args.report.write_text(json.dumps(report, indent=1, ensure_ascii=False), "utf-8")
+    bad = [v["id"] for v in report["verify"] if not v["content_ok"]]
+    if bad:
+        print("FAILED:", bad)
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

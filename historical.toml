@@ -1,0 +1,130 @@
+# The historical sources, ingested locally (see docs/design.md). Paths are relative to the folder
+# given with --raw-dir. Snapshot dates: voertuigen from the data (latest datum_tenaamstelling up to
+# the download date); brandstof from the voertuigen file of the same download (`pair`), otherwise
+# the download date - 1.
+
+[[source]]
+dataset = "voertuigen"
+file = "Gekentekende_voertuigen/Totaalbestand gekentekende voertuigen.sav"
+tag = "sav"
+download_date = "2017-12-07"
+scope = "full"
+notes = [
+  "SPSS export, read with pyreadstat. Lossy as published: strings cut to the column width, numbers >= 1000 with a thousands comma stored as decimals (1,968 -> 1.968), vermogen_massarijklaar rounded to 0, dates as dd/mm/yyyy.",
+]
+
+[[source]]
+dataset = "voertuigen"
+file = "Gekentekende_voertuigen/Open_Data_RDW__Gekentekende_voertuigen_20190722.csv"
+download_date = "2019-07-22"
+scope = "full"
+notes = ["Numbers >= 1000 with a thousands comma (2,320)."]
+
+[[source]]
+dataset = "voertuigen"
+file = "Gekentekende_voertuigen/Open_Data_RDW__Gekentekende_voertuigen_20201207.csv"
+download_date = "2020-12-07"
+scope = "full"
+notes = ["Originally saved without a date in the name; the download date is the file time."]
+
+[[source]]
+dataset = "voertuigen"
+file = "Gekentekende_voertuigen/Open_Data_RDW__Gekentekende_voertuigen_20220127.csv"
+download_date = "2022-01-27"
+scope = "full"
+
+[[source]]
+dataset = "voertuigen"
+file = "Gekentekende_voertuigen/Open_Data_RDW__Gekentekende_voertuigen_20250106.csv"
+download_date = "2025-01-06"
+scope = "truncated: subset of personenauto"
+notes = ["Interrupted download of a personenauto export: the last line is cut off mid-row. The file is only roughly sorted, so the cut does not define a kenteken range; vehicles absent from it mean nothing."]
+
+[[source]]
+dataset = "voertuigen"
+file = "Gekentekende_voertuigen/Open_Data_RDW__Gekentekende_voertuigen_20260904.csv"
+download_date = "2026-09-04"
+scope = "subset: bedrijfsauto N2 and N3"
+notes = ["Separator ';', Dutch number notation (8.252, 0,04), dates in the _dt columns as '2026 May 31 12:00:00 AM'."]
+
+[[source]]
+dataset = "voertuigen"
+file = "Gekentekende_voertuigen/gekentekende_voertuigen_2026-10-15.parquet"
+download_date = "2026-10-15"
+scope = "subset: unknown filter, all vehicle kinds, 11 columns"
+
+[[source]]
+dataset = "brandstof"
+file = "Gekentekende_voertuigen_brandstof/Open_Data_RDW__Gekentekende_voertuigen_brandstof_20190722.csv"
+download_date = "2019-07-22"
+pair = "Gekentekende_voertuigen/Open_Data_RDW__Gekentekende_voertuigen_20190722.csv"
+scope = "full"
+
+[[source]]
+dataset = "brandstof"
+file = "Gekentekende_voertuigen_brandstof/Open_Data_RDW__Gekentekende_voertuigen_brandstof_20200127.csv"
+download_date = "2020-01-27"
+scope = "full"
+
+[[source]]
+dataset = "brandstof"
+file = "Gekentekende_voertuigen_brandstof/Open_Data_RDW__Gekentekende_voertuigen_brandstof_20201207.csv"
+download_date = "2020-12-07"
+pair = "Gekentekende_voertuigen/Open_Data_RDW__Gekentekende_voertuigen_20201207.csv"
+scope = "full"
+
+[[source]]
+dataset = "brandstof"
+file = "Gekentekende_voertuigen_brandstof/Open_Data_RDW__Gekentekende_voertuigen_brandstof_20220127.csv"
+download_date = "2022-01-27"
+pair = "Gekentekende_voertuigen/Open_Data_RDW__Gekentekende_voertuigen_20220127.csv"
+scope = "full"
+
+[[source]]
+dataset = "brandstof"
+file = "Gekentekende_voertuigen_brandstof/Open_Data_RDW__Gekentekende_voertuigen_brandstof_20230113.csv"
+download_date = "2023-01-13"
+scope = "full"
+
+[[source]]
+dataset = "brandstof"
+file = "Gekentekende_voertuigen_brandstof/Open_Data_RDW__Gekentekende_voertuigen_brandstof_20250107.csv"
+download_date = "2025-01-07"
+scope = "full"
+notes = ["Only kenteken and brandstof omschrijving."]
+
+[[source]]
+dataset = "brandstof"
+file = "Gekentekende_voertuigen_brandstof/Open_Data_RDW__Gekentekende_voertuigen_brandstof_20250916.csv"
+download_date = "2025-09-16"
+scope = "full"
+
+[[source]]
+dataset = "brandstof"
+file = "Gekentekende_voertuigen_brandstof/Brandstofverbruik_20250916.csv"
+tag = "elektriciteit"
+download_date = "2025-09-16"
+scope = "subset: brandstof_omschrijving Elektriciteit"
+
+[[source]]
+dataset = "brandstof"
+file = "Gekentekende_voertuigen_brandstof/Open_Data_RDW__Gekentekende_voertuigen_brandstof_20260618.csv"
+download_date = "2026-06-18"
+scope = "full"
+notes = ["Decimal comma in the WLTP columns."]
+
+[[source]]
+dataset = "brandstof"
+file = "Gekentekende_voertuigen_brandstof/gekentekende_voertuigen_brandstof_api_2026-09-04.csv"
+tag = "api"
+download_date = "2026-09-04"
+pair = "Gekentekende_voertuigen/Open_Data_RDW__Gekentekende_voertuigen_20260904.csv"
+scope = "full"
+notes = ["Fetched through the SODA API: kenteken, brandstof_volgnummer and brandstof_omschrijving only."]
+
+[[source]]
+dataset = "brandstof"
+file = "Gekentekende_voertuigen_brandstof/gekentekende_voertuigen_brandstof_2026-10-15.parquet"
+download_date = "2026-10-15"
+pair = "Gekentekende_voertuigen/gekentekende_voertuigen_2026-10-15.parquet"
+scope = "full"
