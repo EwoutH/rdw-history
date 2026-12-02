@@ -354,8 +354,10 @@ def test_newest_check_catches_bad_events(tmp_path):
     assert {p: p.read_bytes() for p in st.files()} == before
 
 
-def test_latest_follows_derived_columns(tmp_path):
-    """latest has every column, stored or derived, from the newest source with the key and column."""
+def test_latest_has_stored_columns_only(tmp_path):
+    """latest holds the stored columns, from the newest source that stores the column and has the key.
+    A column every source derives (api_*) is not in it; a column some source stores is, with the
+    stored values only."""
     head = "Kenteken,Vervaldatum APK,Vervaldatum APK DT,API Gekentekende_voertuigen_assen\n"
     a = tmp_path / "a.csv"  # the _dt column doesn't follow its rule here, so it is stored
     a.write_text(head + f"01AB23,20200101,rommel,{API}\n02CD34,20200202,rommel,{API}\n", "utf-8")
@@ -367,10 +369,11 @@ def test_latest_follows_derived_columns(tmp_path):
         st = build(tmp_path / f"s{j}", srcs, order)
         assert "vervaldatum_apk_dt" in st.source("voertuigen-2021-03-01")["derived"]
         assert "vervaldatum_apk_dt" not in st.source("voertuigen-2020-03-01")["derived"]
+        lp = st._latest("voertuigen")
+        assert "api_gekentekende_voertuigen_assen" not in pq.read_schema(lp).names
         rows = {r[0]: r[1:] for r in st.con.sql(
-            f"SELECT kenteken, vervaldatum_apk_dt, api_gekentekende_voertuigen_assen "
-            f"FROM '{st._latest('voertuigen')}'").fetchall()}
-        assert rows == {"01AB23": ("01/01/2021 12:00:00 AM", API), "02CD34": ("rommel", API)}, order
+            f"SELECT kenteken, vervaldatum_apk, vervaldatum_apk_dt FROM '{lp}'").fetchall()}
+        assert rows == {"01AB23": ("20210101", "rommel"), "02CD34": ("20200202", "rommel")}, order
         for s in st.log():
             assert st.verify(s["id"])["content_ok"], s["id"]
 
