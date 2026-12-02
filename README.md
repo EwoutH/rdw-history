@@ -20,7 +20,7 @@ configs:
 
 The history of the RDW open datasets [Gekentekende voertuigen](https://opendata.rdw.nl/d/m9d7-ebf2) and [Gekentekende voertuigen brandstof](https://opendata.rdw.nl/d/8ys7-d773) in one compact store. RDW publishes only the current state of these datasets. This store holds every past copy that could be found, from 2017 on, and will add a new snapshot every month. You can query it for the fleet on any date, or for the changes over any period. Every source file it was built from can be rebuilt from it, exactly.
 
-The store is 3.5 GB of parquet files, published as the Hugging Face dataset [EwoutH/rdw-history](https://huggingface.co/datasets/EwoutH/rdw-history). It is queried with [DuckDB](https://duckdb.org) through the macros in `rdw.sql`, which comes with the data. The code that builds it is on GitHub: [EwoutH/rdw-history](https://github.com/EwoutH/rdw-history).
+The store is 3.5 GB of parquet files, published as the Hugging Face dataset [EwoutH/rdw-history](https://huggingface.co/datasets/EwoutH/rdw-history). It is queried with [DuckDB](https://duckdb.org) through the macros in `rdw.sql` (DuckDB 2.0 or later), which comes with the data. The code that builds it is on GitHub: [EwoutH/rdw-history](https://github.com/EwoutH/rdw-history).
 
 ## Download
 

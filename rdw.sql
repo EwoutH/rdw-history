@@ -1,7 +1,8 @@
--- Query macros for an rdw-history store, tested with DuckDB 2.0.1.
+-- Query macros for an rdw-history store, DuckDB 2.0 or later.
 --
 --   SET VARIABLE rdw_store = 'path/to/store';   -- the store folder, or 'hf://datasets/EwoutH/rdw-history[@tag]'
---   .read rdw.sql                               -- or run this file's text from any DuckDB client
+--   .read rdw.sql                               -- or run this file's text from any DuckDB client;
+--                                                  this file is read locally, also for an hf:// store
 --
 -- ds is 'voertuigen' or 'brandstof'; d, d1, d2 are dates; cols is a list of column names, e.g. ['merk'].
 -- Every value is text, as in the source files. Derived columns (*_dt, api_*) are not stored: compute
