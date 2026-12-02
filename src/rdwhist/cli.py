@@ -1,4 +1,4 @@
-"""Command line interface: rdwhist add | rebuild | verify | sources | manifest | sync."""
+"""Command line interface: rdwhist add | rebuild | verify | sources."""
 
 from __future__ import annotations
 
@@ -7,7 +7,6 @@ import json
 from pathlib import Path
 
 from .store import Store
-from .sync import REPO, release_assets, sync
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -36,19 +35,8 @@ def main(argv: list[str] | None = None) -> None:
     v.add_argument("source", nargs="*", help="default: all sources")
 
     sub.add_parser("sources", help="print the source log")
-    sub.add_parser("manifest", help="write manifest.json: every store file's size and SHA-256")
-
-    y = sub.add_parser("sync", help="download the files of a release that differ from the --store folder")
-    y.add_argument("--release", help="release tag (default: the latest)")
-    y.add_argument("--repo", default=REPO)
 
     args = ap.parse_args(argv)
-    if args.cmd == "sync":  # needs no Store: the folder may be empty
-        tag, assets = release_assets(args.repo, args.release)
-        r = sync(args.store, assets)
-        print(f"{args.store} is at {tag}: {len(r['downloaded'])} files downloaded ({r['bytes'] / 1e6:,.0f} MB), "
-              f"{r['kept']} kept, {len(r['removed'])} removed")
-        return
     st = Store(args.store, sample=getattr(args, "sample", None), memory_limit=args.memory_limit,
                threads=args.threads)
     if args.cmd == "add":
@@ -69,8 +57,6 @@ def main(argv: list[str] | None = None) -> None:
             bad += not res["content_ok"]
             print(json.dumps(res))
         raise SystemExit(1 if bad else 0)
-    elif args.cmd == "manifest":
-        print(st.write_manifest())
     elif args.cmd == "sources":
         for s in st.log():
             print(f"{s['id']:45} {s['scope'][:40]:40} {s['rows']:>12,} rows {s['events']:>12,} events")
