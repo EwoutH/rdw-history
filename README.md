@@ -1,7 +1,125 @@
 # rdw-history
 
-The full history of the RDW open datasets [Gekentekende voertuigen](https://opendata.rdw.nl/d/m9d7-ebf2) and [Gekentekende voertuigen brandstof](https://opendata.rdw.nl/d/8ys7-d773), in one compact store. Every source file it was built from can be rebuilt from it, and it can be queried for the fleet on any date or the changes in any period. The store is updated monthly and published as a GitHub Release.
+The history of the RDW open datasets [Gekentekende voertuigen](https://opendata.rdw.nl/d/m9d7-ebf2) and [Gekentekende voertuigen brandstof](https://opendata.rdw.nl/d/8ys7-d773) in one compact store. RDW publishes only the current state of these datasets. This store holds every past copy that could be found, from 2017 on, and will add a new snapshot every month. You can query it for the fleet on any date, or for the changes over any period. Every source file it was built from can be rebuilt from it, exactly.
 
-Status: in development. The design is in [docs/design.md](docs/design.md).
+The store is 3.5 GB of parquet files, published as a [GitHub Release](https://github.com/EwoutH/rdw-history/releases). It is queried with [DuckDB](https://duckdb.org) through the macros in [rdw.sql](rdw.sql).
 
-The code is MIT licensed (see [LICENSE](LICENSE)). The data is published by RDW as open data under CC0.
+## Download
+
+Download every file of the latest release into one folder, with the [GitHub CLI](https://cli.github.com):
+
+```sh
+gh release download --repo EwoutH/rdw-history --dir store
+```
+
+Or download them by hand from the [releases page](https://github.com/EwoutH/rdw-history/releases). Each release holds the complete store, so you need only one.
+
+## Query
+
+Open DuckDB, point it at the folder and load the macros:
+
+```sql
+SET VARIABLE rdw_store = 'store';
+.read store/rdw.sql
+```
+
+From Python, the same with `con.execute("SET VARIABLE rdw_store = 'store'")` and `con.execute(open("store/rdw.sql").read())`.
+
+The datasets are `'voertuigen'` (one row per kenteken) and `'brandstof'` (one row per kenteken and fuel). The macros:
+
+| Macro | Gives |
+|---|---|
+| `rdw_fleet(ds, date)` | The vehicles registered on a date: `kenteken` (and for brandstof `brandstof_omschrijving`), `last_seen`, `inferred` |
+| `rdw_values(ds, date, cols)` | The value of each column in `cols` on that date, one row per vehicle and column, with `since`: the date of the source that set it |
+| `rdw_changes(ds, date1, date2, cols)` | Every change of these columns after `date1` up to `date2`, with the value `before` and `after` |
+| `rdw_coverage(ds, date)` | The sources a date rests on and their age on that date |
+| `rdw_sources()` | The sources, with their snapshot date, scope, row count and columns |
+| `rdw_latest(ds)` | Every vehicle ever seen, with the latest value of each column |
+
+Passenger cars on 31 December 2023 by fuel:
+
+```sql
+WITH cars AS (
+    SELECT kenteken FROM rdw_values('voertuigen', '2023-12-31', ['voertuigsoort'])
+    WHERE v = 'Personenauto')
+SELECT brandstof_omschrijving, count(*) AS n
+FROM rdw_fleet('brandstof', '2023-12-31') JOIN cars USING (kenteken)
+GROUP BY ALL ORDER BY n DESC;
+```
+
+Several columns as a table:
+
+```sql
+PIVOT (SELECT kenteken, col, v
+       FROM rdw_values('voertuigen', '2020-06-30', ['merk', 'handelsbenaming', 'datum_eerste_toelating']))
+ON col USING first(v);
+```
+
+The colour history of one vehicle:
+
+```sql
+SELECT snapshot_date, before, after
+FROM rdw_changes('voertuigen', '2000-01-01', '2100-01-01', ['eerste_kleur'])
+WHERE kenteken = '06DFJH';
+```
+
+On the full store, each of these takes 10 to 60 seconds on a laptop.
+
+Column names are those of the current RDW API (`merk`, `datum_eerste_toelating`, …); older headers are mapped to them. Every value is text, exactly as in the source file, so dates look like `20200630` and numbers like `1,5` depending on the source. The derived columns (`*_dt` and `api_*`) are not stored: compute them from their base column.
+
+## What a date means
+
+The store holds snapshots, not a register of events, so a date's answer is only as good as the sources around it. `rdw_coverage` shows what it rests on.
+
+- A date uses the sources with a snapshot date on or before it. Between sources, nothing is known of what changed.
+- The vehicles registered on a date are those in the newest *full* source on or before it, plus the vehicles that first appear in a partial source after it (`inferred`). A vehicle missing from a partial source means nothing.
+- A value is the one in the newest source that had the vehicle and the column. Some sources have only a few columns, so `since` can be much older than the date.
+- Changes include changes of format by RDW, such as a new notation for a date. They are stored as observed: the store never corrects values.
+
+On 31 December 2023, for example, the voertuigen fleet rests on the full export of 25 January 2022, 705 days old, plus the vehicles new in a partial copy of 7 May 2023.
+
+## Sources
+
+| Source | Scope | Rows | Columns |
+|---|---|---:|---:|
+| voertuigen-2017-11-30-sav | full | 13,834,374 | 60 |
+| voertuigen-2019-07-20 | full | 14,283,591 | 64 |
+| voertuigen-2020-12-05 | full | 14,569,116 | 63 |
+| voertuigen-2022-01-25 | full | 14,794,126 | 90 |
+| voertuigen-2023-05-07-wayback | truncated: the first 3.24M rows of the export, all vehicle kinds | 3,242,126 | 96 |
+| voertuigen-2024-09-12 | full | 16,442,514 | 96 |
+| voertuigen-2025-01-05 | truncated: subset of personenauto | 4,150,652 | 96 |
+| voertuigen-2026-08-28-wayback | truncated: the first 2.41M rows of the export, all vehicle kinds | 2,412,693 | 98 |
+| voertuigen-2026-09-02 | subset: bedrijfsauto N2 and N3 | 159,720 | 98 |
+| voertuigen-2026-09-28-api | full | 16,861,804 | 94 |
+| voertuigen-2026-10-14 | subset: unknown filter, all vehicle kinds, 11 columns | 8,659,992 | 11 |
+| brandstof-2019-07-20 | full | 13,529,216 | 19 |
+| brandstof-2020-01-26 | full | 13,686,986 | 19 |
+| brandstof-2020-12-05 | full | 13,870,849 | 34 |
+| brandstof-2022-01-25 | full | 14,006,867 | 36 |
+| brandstof-2023-01-12 | full | 14,300,339 | 36 |
+| brandstof-2024-09-12 | full | 15,926,250 | 36 |
+| brandstof-2025-01-06 | full | 16,140,812 | 2 |
+| brandstof-2025-09-15 | full | 16,456,204 | 8 |
+| brandstof-2025-09-15-elektriciteit | subset: brandstof_omschrijving Elektriciteit | 2,344,808 | 19 |
+| brandstof-2026-06-17 | full | 16,863,305 | 36 |
+| brandstof-2026-09-02-api | full | 16,964,810 | 3 |
+| brandstof-2026-10-14 | full | 17,017,180 | 20 |
+| brandstof-2026-11-30 | full | 17,080,809 | 36 |
+
+The date in a source's name is its snapshot date: the date the data describes. Most files are bulk exports downloaded from RDW. The `notes` in [sources.jsonl](sources.jsonl) say where the others came from, and what is odd about a file. If you have a copy of either dataset from a date that is missing here, please open an issue.
+
+## Rebuild a source file
+
+The `rdwhist` command line tool rebuilds any source file from the store:
+
+```sh
+uv tool install git+https://github.com/EwoutH/rdw-history
+rdwhist --store store rebuild voertuigen-2019-07-20
+```
+
+A CSV source comes back with the same header, cells, separator, quoting and line endings as the original, with rows sorted by kenteken. The tool also adds new sources (`rdwhist add`); the monthly update uses it. How the store works is in [docs/design.md](docs/design.md).
+
+## License and credits
+
+The code is MIT licensed (see [LICENSE](LICENSE)). The data is published by RDW as open data under CC0. The two sources of 12 September 2024 are from [Zenodo record 13765581](https://zenodo.org/records/13765581) by Matteo De Felice (CC BY 4.0). Two others are captures by the [Internet Archive](https://web.archive.org), and the voertuigen source of 28 September 2026 is from the Hugging Face dataset Flexan/All-Dutch-Vehicles-compressed.
