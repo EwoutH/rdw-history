@@ -691,6 +691,21 @@ class Store:
                 np.save(f, m)
                 later.append(f)
 
+            # for latest after a middle insert: which of its keys no later source has with a column.
+            # Columns are grouped by the later sources that have them (nearly all share one group).
+            groups: dict[tuple[int, ...], Path] = {}
+            if after:
+                for c in cols:
+                    g = tuple(j for j, s in enumerate(after) if any(x["col"] == c for x in s["columns"]))
+                    groups.setdefault(g, d / f"keep_{len(groups)}.npy")
+
+                def keep_mask(g):
+                    keep = np.ones(len(K), bool)
+                    for j in g:
+                        keep &= ~_isin(K, np.load(later[j], mmap_mode="r"))
+                    np.save(groups[g], keep)
+                self._map(keep_mask, list(groups))
+
             # events, exceptions, fix-ups and the column hash: one column at a time
             def one(c):
                 fixes: list[int] = []
@@ -710,10 +725,8 @@ class Store:
                 if c in keys:
                     return c, 0, fixes, h
                 if after:  # latest: this source's value where no later source has the key and column
-                    keep = np.ones(len(K), bool)
-                    for j, s in enumerate(after):
-                        if any(x["col"] == c for x in s["columns"]):
-                            keep &= ~_isin(K, np.load(later[j], mmap_mode="r"))
+                    g = tuple(j for j, s in enumerate(after) if any(x["col"] == c for x in s["columns"]))
+                    keep = np.load(groups[g])
                     pq.write_table(pa.table({"key": pa.array(K[keep], pa.uint64()), "v": v.filter(pa.array(keep))}),
                                    d / f"upd_{c}.parquet")
                 if c in rules:
