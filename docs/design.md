@@ -68,7 +68,7 @@ The profile of a CSV source: BOM, line ending, separator, the quoting rule (`min
 
 The column hashes run in parallel and need no rows assembled: on voertuigen 2024 (16.4M × 96) they take 12 s. The hash is computed from the file at ingest and must match after every rebuild.
 
-`manifest.json` lists the store format version and, for every file, its name, size and SHA-256.
+`manifest.json` lists the store format version and, for every file of a release (the store files and `rdw.sql`), its name, size and SHA-256. `rdwhist sync` uses it to keep a local copy in step with a release: it downloads only the files whose SHA-256 differs, checks each download against the manifest before moving them all into place, and removes store files the release no longer has.
 
 **Order independence.** Adding a source in the middle of the order writes its own event file and updates the events of the next observer of each (key, column) it touches. Keys don't depend on the order sources were added, so the same set of sources gives the same events in any order; a test checks this.
 
@@ -142,7 +142,7 @@ Workflow `monthly.yml`, on `cron: 17 4 1-4 * *` and on manual dispatch: 05:17 Am
    - convert it to parquet, then delete the CSV.
 4. Add both sources (fast path) and verify them.
 5. Rebuild and verify all sources, if the first runs show there is time. Otherwise verify one source per month in rotation.
-6. Create a draft release `store-YYYY-MM-DD` and upload all files and `manifest.json`. Check the uploaded sizes and digests, then publish it and mark it as latest.
+6. Copy `rdw.sql` into the store folder, write `manifest.json` (`rdwhist manifest`), create a draft release `store-YYYY-MM-DD` and upload every file of the folder. Check the uploaded sizes and digests, then publish it and mark it as latest.
 7. Commit the new `sources.jsonl` lines to `main` through the GitHub API, so the commit is signed by GitHub. The release is authoritative. If this commit fails, the next run restores it from the release.
 8. Prune old releases (see below).
 

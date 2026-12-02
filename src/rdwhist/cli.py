@@ -1,4 +1,4 @@
-"""Command line interface: rdwhist add | rebuild | verify | sources | manifest."""
+"""Command line interface: rdwhist add | rebuild | verify | sources | manifest | sync."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 from .store import Store
+from .sync import REPO, release_assets, sync
 
 
 def main(argv: list[str] | None = None) -> None:
@@ -37,7 +38,17 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_parser("sources", help="print the source log")
     sub.add_parser("manifest", help="write manifest.json: every store file's size and SHA-256")
 
+    y = sub.add_parser("sync", help="download the files of a release that differ from the --store folder")
+    y.add_argument("--release", help="release tag (default: the latest)")
+    y.add_argument("--repo", default=REPO)
+
     args = ap.parse_args(argv)
+    if args.cmd == "sync":  # needs no Store: the folder may be empty
+        tag, assets = release_assets(args.repo, args.release)
+        r = sync(args.store, assets)
+        print(f"{args.store} is at {tag}: {len(r['downloaded'])} files downloaded ({r['bytes'] / 1e6:,.0f} MB), "
+              f"{r['kept']} kept, {len(r['removed'])} removed")
+        return
     st = Store(args.store, sample=getattr(args, "sample", None), memory_limit=args.memory_limit,
                threads=args.threads)
     if args.cmd == "add":

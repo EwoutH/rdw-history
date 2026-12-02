@@ -6,13 +6,14 @@ The store is 3.5 GB of parquet files, published as a [GitHub Release](https://gi
 
 ## Download
 
-Download every file of the latest release into one folder, with the [GitHub CLI](https://cli.github.com):
+Keep one copy of the store in a central folder and use it from any project. The `rdwhist` tool downloads the latest release into it, and on later runs only the files that changed:
 
 ```sh
-gh release download --repo EwoutH/rdw-history --dir store
+uv tool install git+https://github.com/EwoutH/rdw-history
+rdwhist --store ~/data/rdw-history sync
 ```
 
-Or download them by hand from the [releases page](https://github.com/EwoutH/rdw-history/releases). Each release holds the complete store, so you need only one.
+Every downloaded file is checked against the release's `manifest.json` before it replaces a local one. Without the tool, download every file of the [latest release](https://github.com/EwoutH/rdw-history/releases/latest) into one folder, e.g. with `gh release download --repo EwoutH/rdw-history --dir store`. Each release holds the complete store, so you need only one.
 
 ## Query
 
@@ -110,11 +111,10 @@ The date in a source's name is its snapshot date: the date the data describes. M
 
 ## Rebuild a source file
 
-The `rdwhist` command line tool rebuilds any source file from the store:
+The `rdwhist` tool (see [Download](#download)) also rebuilds any source file from the store:
 
 ```sh
-uv tool install git+https://github.com/EwoutH/rdw-history
-rdwhist --store store rebuild voertuigen-2019-07-20
+rdwhist --store ~/data/rdw-history rebuild voertuigen-2019-07-20
 ```
 
 A CSV source comes back with the same header, cells, separator, quoting and line endings as the original, with rows sorted by kenteken. The tool also adds new sources (`rdwhist add`); the monthly update uses it. How the store works is in [docs/design.md](docs/design.md).

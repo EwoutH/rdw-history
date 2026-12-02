@@ -404,6 +404,14 @@ def _rule(rule: dict, base: pa.Array | None, n: int) -> pa.Array:
     raise ValueError(f"unknown rule {rule['rule']}")
 
 
+def file_sha256(p: Path) -> str:
+    h = hashlib.sha256()
+    with open(p, "rb") as f:
+        while chunk := f.read(1 << 24):
+            h.update(chunk)
+    return h.hexdigest()
+
+
 # --- the store ---------------------------------------------------------------------------------
 
 class Store:
@@ -483,14 +491,10 @@ class Store:
         return [p for p in out if p.exists()]
 
     def write_manifest(self) -> Path:
-        """Write manifest.json: the format version and every store file's name, size and SHA-256."""
-        def sha256(p: Path) -> str:
-            h = hashlib.sha256()
-            with open(p, "rb") as f:
-                while chunk := f.read(1 << 24):
-                    h.update(chunk)
-            return h.hexdigest()
-        files = [{"name": p.name, "bytes": p.stat().st_size, "sha256": sha256(p)} for p in self.files()]
+        """Write manifest.json: the format version and the name, size and SHA-256 of every file of a
+        release: the store files and rdw.sql, if it is in the folder."""
+        paths = self.files() + [p for p in [self.root / "rdw.sql"] if p.exists()]
+        files = [{"name": p.name, "bytes": p.stat().st_size, "sha256": file_sha256(p)} for p in paths]
         out = self.root / "manifest.json"
         out.write_text(json.dumps({"format": FORMAT, "files": files}, indent=1) + "\n", "utf-8", newline="\n")
         return out
