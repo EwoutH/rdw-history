@@ -15,7 +15,6 @@ encoding, sampling) works on the staged copy.
 from __future__ import annotations
 
 import hashlib
-import io
 import json
 import math
 import shutil
@@ -253,7 +252,6 @@ def csv_profile(path: Path) -> dict:
     eol = "\r\n" if body[nl - 1:nl] == b"\r" else "\n"
     header_line = body[:nl + 1 - len(eol)].decode("utf-8")
     sep = ";" if header_line.count(";") > header_line.count(",") else ","
-    header = _parse(header_line, sep)[0]
     # quoting rule from whole lines in the head
     cut = body.rfind(eol.encode())
     lines_text = body[:cut + len(eol)].decode("utf-8", errors="replace")
