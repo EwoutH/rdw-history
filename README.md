@@ -93,7 +93,7 @@ The colour history of one vehicle:
 SELECT snapshot_date, before, after FROM rdw_vehicle('voertuigen', '06DFJH') WHERE col = 'eerste_kleur';
 ```
 
-On the full store, a query for one vehicle takes about a second; queries over the whole fleet take 10 seconds to 2 minutes on a laptop, depending on the number of columns. To reuse a result, write it to a file: `COPY (...) TO 'fleet_2023.parquet'`.
+On the full store, a query for one vehicle takes about a second; a query over the whole fleet for one column takes 20–40 seconds on a laptop. Ask a few columns at a time: with many columns in one query, DuckDB aggregates them all at once, runs out of memory and stalls. For a wide table, write each column to a table or file and join them on `key`. To reuse a result, write it to a file: `COPY (...) TO 'fleet_2023.parquet'`.
 
 Column names are those of the current RDW API (`merk`, `datum_eerste_toelating`, …); older headers are mapped to them. The derived columns (`*_dt` and `api_*`) are not stored: compute them from their base column.
 

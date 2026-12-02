@@ -61,13 +61,17 @@ CREATE OR REPLACE MACRO rdw_fleet(ds, d) AS TABLE
 
 -- The values on d of the keys alive on d, one row per key and column in cols (PIVOT for a table).
 -- since and source: the snapshot date and id of the source that set the value. A value is null if no
--- source had it.
+-- source had it; since and source are then null too.
+-- With many columns over the whole fleet this can run out of memory and stall: DuckDB aggregates every
+-- column at once. Ask a few columns at a time and join the results on key (see docs/design.md).
 CREATE OR REPLACE MACRO rdw_values(ds, d, cols) AS TABLE
     WITH v AS (SELECT key, col, arg_max_null(v, o) AS v, max(snapshot_date) AS since, arg_max(source, o) AS source
                FROM rdw_events(ds) WHERE list_contains(cols, col) AND snapshot_date <= d::DATE
                GROUP BY key, col)
-    SELECT f.* EXCLUDE (last_seen, inferred), v.col, v.v, v.since, v.source
-    FROM rdw_fleet(ds, d) f JOIN v USING (key);
+    SELECT f.* EXCLUDE (last_seen, inferred), c.col, v.v, v.since, v.source
+    FROM rdw_fleet(ds, d) f
+    CROSS JOIN (SELECT unnest(cols) AS col) c
+    LEFT JOIN v ON v.key = f.key AND v.col = c.col;
 
 -- Every change of a column in cols by a source with a snapshot date in (d1, d2], with the value
 -- before it (null for a key or column seen for the first time) and the source of that value. Changes

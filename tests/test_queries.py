@@ -68,10 +68,11 @@ def test_macros(tmp_path, dataset, seed):
             for k, vals in rows.items():
                 for c, v in vals.items():
                     ref[k + (c,)] = v
-        ref = {k: v for k, v in ref.items() if k[:nk] in alive and v is not None}
-        got = {tuple(r[:-1]): r[-1] for r in con.sql(
-            f"SELECT {keys}, col, v FROM rdw_values('{dataset}', '{d}', {cols}) WHERE v IS NOT NULL").fetchall()}
-        assert got == ref, d
+        # one row per alive key and column, null where no source had a value
+        ref = {k + (c,): ref.get(k + (c,)) for k in alive for c in cols}
+        rows = con.sql(f"SELECT {keys}, col, v FROM rdw_values('{dataset}', '{d}', {cols})").fetchall()
+        got = {tuple(r[:-1]): r[-1] for r in rows}
+        assert len(rows) == len(got) and got == ref, d
 
     # every change over the whole period, with the value before it
     ref, last = set(), {}
