@@ -32,6 +32,7 @@ The datasets are `'voertuigen'` (one row per kenteken) and `'brandstof'` (one ro
 | `rdw_fleet(ds, date)` | The vehicles registered on a date: `kenteken` (and for brandstof `brandstof_omschrijving`), `last_seen`, `inferred` |
 | `rdw_values(ds, date, cols)` | The value of each column in `cols` on that date, one row per vehicle and column, with `since`: the date of the source that set it |
 | `rdw_changes(ds, date1, date2, cols)` | Every change of these columns after `date1` up to `date2`, with the value `before` and `after` |
+| `rdw_vehicle(ds, kenteken)` | The full history of one vehicle: every change of every column, with `before` and `after`, in a second |
 | `rdw_coverage(ds, date)` | The sources a date rests on and their age on that date |
 | `rdw_sources()` | The sources, with their snapshot date, scope, row count and columns |
 | `rdw_latest(ds)` | Every vehicle ever seen, with the latest value of each column |
@@ -58,12 +59,10 @@ ON col USING first(v);
 The colour history of one vehicle:
 
 ```sql
-SELECT snapshot_date, before, after
-FROM rdw_changes('voertuigen', '2000-01-01', '2100-01-01', ['eerste_kleur'])
-WHERE kenteken = '06DFJH';
+SELECT snapshot_date, before, after FROM rdw_vehicle('voertuigen', '06DFJH') WHERE col = 'eerste_kleur';
 ```
 
-On the full store, each of these takes 10 to 60 seconds on a laptop.
+On the full store, a query for one vehicle takes about a second; queries over the whole fleet take 10 to 60 seconds on a laptop. To reuse a result, write it to a file: `COPY (...) TO 'fleet_2023.parquet'`.
 
 Column names are those of the current RDW API (`merk`, `datum_eerste_toelating`, …); older headers are mapped to them. Every value is text, exactly as in the source file, so dates look like `20200630` and numbers like `1,5` depending on the source. The derived columns (`*_dt` and `api_*`) are not stored: compute them from their base column.
 

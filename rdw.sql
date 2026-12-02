@@ -76,3 +76,26 @@ CREATE OR REPLACE MACRO rdw_changes(ds, d1, d2, cols) AS TABLE
            e.col, e.source, e.snapshot_date, e.before, e.v AS after
     FROM e JOIN rdw_latest(ds) l USING (key)
     WHERE e.snapshot_date > d1::DATE;
+
+-- The store key of a kenteken: a base-37 number that sorts like the string (see docs/design.md).
+-- A brandstof key is this code times 2^32 plus the fuel and occurrence, so it lies in
+-- [code * 2^32, (code + 1) * 2^32).
+CREATE OR REPLACE MACRO rdw_key(kenteken) AS
+    list_sum([CASE WHEN i <= length(kenteken)
+                   THEN instr('0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ', upper(kenteken)[i]) * 37 ** (6 - i)
+                   ELSE 0 END
+              FOR i IN range(1, 7)])::UBIGINT;
+
+-- The full history of one vehicle: every change of every column, with the value before it. col '@in'
+-- is membership: after '1' where the vehicle enters a source, null where it is missing from one.
+-- Reads only the row groups of that key, so it takes a second or so.
+CREATE OR REPLACE MACRO rdw_vehicle(ds, kenteken) AS TABLE
+    WITH e AS (SELECT key, col, source, snapshot_date, v,
+                      lag(v) OVER (PARTITION BY key, col ORDER BY o) AS before
+               FROM rdw_events(ds)
+               WHERE key BETWEEN rdw_key(kenteken) * (CASE WHEN ds = 'brandstof' THEN 4294967296 ELSE 1 END)::UBIGINT
+                             AND (rdw_key(kenteken) + 1) * (CASE WHEN ds = 'brandstof' THEN 4294967296 ELSE 1 END)::UBIGINT - 1)
+    SELECT COLUMNS(lambda c: c IN ('kenteken', 'brandstof_omschrijving', 'occurrence')),
+           e.col, e.source, e.snapshot_date, e.before, e.v AS after
+    FROM e JOIN rdw_latest(ds) l USING (key)
+    ORDER BY ALL;

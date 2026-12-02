@@ -87,3 +87,19 @@ def test_macros(tmp_path, dataset, seed):
     mid = obs[len(obs) // 2][0]["snapshot_date"]
     part = con.sql(f"SELECT count(*) FROM rdw_changes('{dataset}', '{mid}', '2100-01-01', {cols})").fetchall()[0][0]
     assert part == sum(r[nk + 1] > mid for r in ref)
+
+
+@pytest.mark.parametrize("dataset,seed", [("voertuigen", 15), ("brandstof", 16)])
+def test_vehicle(tmp_path, dataset, seed):
+    build(tmp_path / "store", make_sources(tmp_path, dataset, 5, seed), list(range(5)))
+    con = connect(tmp_path / "store")
+    assert con.sql(f"SELECT count(*) FROM rdw_latest('{dataset}') "
+                   f"WHERE key // {2 ** 32 if dataset == 'brandstof' else 1} <> rdw_key(lower(kenteken))"
+                   ).fetchall() == [(0,)]
+    cols = [r[0] for r in con.sql(f"SELECT DISTINCT col FROM rdw_events('{dataset}')").fetchall()]
+    ks = "kenteken" if dataset == "voertuigen" else "kenteken, brandstof_omschrijving"
+    for (k,) in con.sql(f"SELECT DISTINCT kenteken FROM rdw_latest('{dataset}')").fetchall():
+        q = f"SELECT {ks}, col, source, before, after FROM "
+        assert sorted(con.sql(q + f"rdw_vehicle('{dataset}', '{k}')").fetchall(), key=str) == sorted(
+            con.sql(q + f"rdw_changes('{dataset}', '1900-01-01', '2100-01-01', {cols}) WHERE kenteken = '{k}'"
+                    ).fetchall(), key=str), k

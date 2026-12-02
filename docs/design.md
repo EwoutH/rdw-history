@@ -125,6 +125,7 @@ DuckDB SQL macros in one file, `rdw.sql`, so the store can be queried from any D
 - `rdw_coverage(ds, D)`: what D rests on: F and the partial sources after it, with their age on D.
 - `rdw_values(ds, D, cols)`: the value of each column for the keys alive on D, the latest event with o ≤ D, and `since`, the date of the source that set it. One row per key and column; PIVOT gives a table.
 - `rdw_changes(ds, D1, D2, cols)`: every change with o in (D1, D2], with the value before it. Format changes by RDW show up as changes. Filtering them out is for the interpretation layer.
+- `rdw_vehicle(ds, kenteken)`: every change of one vehicle. It filters the events on the key range of the kenteken (`rdw_key`, the key code in SQL), so DuckDB reads only the row groups that hold it: a second instead of a scan of every event.
 - `rdw_sources()`, `rdw_latest(ds)`, `rdw_events(ds)`: the source log, `latest` and the events with their source.
 
 Rebuilding a source stays in the CLI (`rdwhist rebuild`). A test checks every macro against the generated source rows at every source date.
