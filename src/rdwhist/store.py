@@ -675,6 +675,7 @@ class Store:
         lp = self._latest(ds)
         latest_keys = pq.read_table(lp, columns=["key"]).column(0).to_numpy() if lp.exists() else np.zeros(0, np.uint64)
         new_latest_keys = np.union1d(latest_keys, K)
+        derived_before = {c for x in before for c in x["derived"]}
 
         with self._scratch() as d:
             # members of the later sources, for the next observers of a middle insert
@@ -708,6 +709,13 @@ class Store:
                 h = column_hash(src.in_content_order(v))
                 if c in keys:
                     return c, 0, fixes, h
+                if after:  # latest: this source's value where no later source has the key and column
+                    keep = np.ones(len(K), bool)
+                    for j, s in enumerate(after):
+                        if any(x["col"] == c for x in s["columns"]):
+                            keep &= ~_isin(K, np.load(later[j], mmap_mode="r"))
+                    pq.write_table(pa.table({"key": pa.array(K[keep], pa.uint64()), "v": v.filter(pa.array(keep))}),
+                                   d / f"upd_{c}.parquet")
                 if c in rules:
                     rule = rules[c]
                     base = src.column(rule["from"]) if "from" in rule else None
@@ -716,8 +724,9 @@ class Store:
                     pq.write_table(pa.table({"key": pa.array(K[mask], pa.uint64()), "v": v.filter(pa.array(mask))}),
                                    d / f"exc_{c}.parquet")
                     return c, int(mask.sum()), fixes, h
-                # an observed column: the state just before this source, aligned to its keys
-                if not after:
+                # an observed column: the state just before this source, aligned to its keys. latest
+                # holds it, unless an earlier source derived the column (latest then has those values)
+                if not after and c not in derived_before:
                     prev = (_align(latest_keys, _strings(pq.read_table(lp, columns=[c]).column(0)), K)
                             if lp.exists() and c in pq.read_schema(lp).names else pa.nulls(len(K), S))
                 else:
@@ -753,8 +762,6 @@ class Store:
                             fixes.append(j)
                         keep_ = pa.array(~hit)
                         pk, pn, po = pk[~hit], pn.filter(keep_), po.filter(keep_)
-                    # changes no later source observes are the latest values
-                    pq.write_table(pa.table({"key": pa.array(pk, pa.uint64()), "v": pn}), d / f"upd_{c}.parquet")
                 return c, n_ev, fixes, h
 
             with phase("columns"):
@@ -793,10 +800,10 @@ class Store:
             self._write_log(log)
             if after:
                 with phase("latest"):
-                    self._write_latest(ds, new_latest_keys, latest_keys, set(observed), d)
+                    self._write_latest(ds, new_latest_keys, latest_keys, set(cols) - keys, d)
             else:
                 with phase("latest_and_check"):
-                    self._latest_and_check(line, src, hashes, members_prev, latest_keys, new_latest_keys, d)
+                    self._latest_and_check(line, src, hashes, members_prev, latest_keys, new_latest_keys, before, d)
         return [after[j]["id"] for j in touched], not after
 
     def _apply_fixes(self, ds: str, s: dict, d: Path, j: int) -> int:
@@ -828,15 +835,20 @@ class Store:
         self._replace(tmp, p)
         return n
 
+    def _latest_cols(self, ds: str) -> list[str]:
+        """The columns of latest: every non-key column in a source's header, stored or derived. A
+        key's value is the one in the newest source that has the key and the column."""
+        cols = set()
+        for s in self.sources(ds):
+            cols |= {x["col"] for x in s["columns"] if x["col"] not in STORE_KEYS[ds]}
+        return column_order(ds, cols)
+
     def _write_latest(self, ds: str, keys: np.ndarray, old_keys: np.ndarray, changed: set[str], d: Path) -> None:
         """Rewrite latest for the key set `keys`: every column re-aligned, the new latest values of the
         `changed` columns (scratch files upd_<col>: key, v) applied, then last_seen and alive."""
         lp = self._latest(ds)
         srcs = self.sources(ds)
-        allcols = set()
-        for s in srcs:
-            allcols |= {x["col"] for x in s["columns"] if self._observes(s, x["col"])}
-        cols = column_order(ds, allcols)
+        cols = self._latest_cols(ds)
         have = set(pq.read_schema(lp).names) if lp.exists() else set()
 
         def one(c):
@@ -877,7 +889,7 @@ class Store:
         self._assemble_latest(ds, keys, cols, files, last_seen, pa.array(alive), d)
 
     def _latest_and_check(self, line: dict, src: _Sorted, hashes: dict[str, bytes], members_prev: np.ndarray,
-                          old_keys: np.ndarray, keys: np.ndarray, d: Path) -> None:
+                          old_keys: np.ndarray, keys: np.ndarray, before: list[dict], d: Path) -> None:
         """For a new newest source: decode it from the old latest (the state just before it) plus the
         events and exceptions just written, check every column against the file, and write the new
         latest from the same arrays. last_seen and alive follow from the old ones."""
@@ -885,10 +897,7 @@ class Store:
         K = src.keys
         lp = self._latest(ds)
         have = set(pq.read_schema(lp).names) if lp.exists() else set()
-        allcols = set()
-        for s in self.sources(ds):
-            allcols |= {x["col"] for x in s["columns"] if self._observes(s, x["col"])}
-        cols = column_order(ds, allcols)
+        cols = self._latest_cols(ds)
         cols_src = [x["col"] for x in line["columns"]]
         observed = {c for c in cols_src if self._observes(line, c)}
         bases = {r["from"] for r in rules.values() if "from" in r}
@@ -901,11 +910,17 @@ class Store:
             if column_hash(src.in_content_order(v)) != hashes[c]:
                 raise StoreError(f"{sid}: column {c} does not decode to the source")
 
-        def one(c):
-            old = _align(old_keys, _strings(pq.read_table(lp, columns=[c]).column(0)), keys) if c in have \
+        def old_column(c):
+            return _align(old_keys, _strings(pq.read_table(lp, columns=[c]).column(0)), keys) if c in have \
                 else pa.nulls(len(keys), S)
+
+        derived_before = {c for x in before for c in x["derived"]}
+
+        def one(c):
+            old = old_column(c)
             if c in observed:
-                dec = old.take(pa.array(at))
+                # the state just before: latest, unless an earlier source derived the column
+                dec = old.take(pa.array(at)) if c not in derived_before else _align(*self._state(ds, c, before), K)
                 ek, ev = self._col_events(ds, sid, c)
                 if len(ek):
                     mask = np.zeros(len(K), bool)
@@ -916,16 +931,19 @@ class Store:
                     _write_column(dec, d / f"dec_{c}.parquet")
                 old = pc.replace_with_mask(old, in_src_a, dec)
             return _write_column(old, d / f"latest_{c}.parquet")
-        files = dict(zip(cols, self._map(one, cols)))
+        plain = [c for c in cols if c not in rules]
+        files = dict(zip(plain, self._map(one, plain)))
 
         def other(c):  # key and derived columns
             if c in rules:
                 f = d / f"dec_{rules[c].get('from')}.parquet"
                 base = _strings(pq.read_table(f).column(0)) if f.exists() else None
-                check(c, self._derived(ds, sid, c, rules[c], base, K))
-            else:
-                check(c, self._key_column(ds, c, K))
-        self._map(other, [c for c in cols_src if c not in observed])
+                dec = self._derived(ds, sid, c, rules[c], base, K)
+                check(c, dec)
+                return c, _write_column(pc.replace_with_mask(old_column(c), in_src_a, dec), d / f"latest_{c}.parquet")
+            check(c, self._key_column(ds, c, K))
+            return c, None
+        files |= {c: f for c, f in self._map(other, [c for c in cols_src if c not in observed]) if f}
         ek, ev = self._col_events(ds, sid, IN)
         came = np.asarray(ev.is_valid())
         members = np.union1d(np.setdiff1d(members_prev, ek[~came], assume_unique=True), ek[came])
