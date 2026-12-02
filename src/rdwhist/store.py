@@ -46,7 +46,7 @@ from .columns import key_map as columns_key_map
 from .content import BATCH, column_hash, content_hash, write_csv, write_parquet
 from .derived import detect, lit
 from .prof import phase
-from .readers import Staged, stage, staged_rel
+from .readers import Staged, serialize_fields, stage, staged_rel
 
 FORMAT = 2
 IN = "@in"  # the membership pseudo-column
@@ -1031,7 +1031,11 @@ class Store:
             n = files[0][1] if files else 0
             batches = _lockstep([(f"c{i}", _Stream(f, "v")) for i, (f, _) in enumerate(files)], n)
             if s["format"] == "csv":
-                write_csv(batches, s["profile"], out)
+                prof = s["profile"]
+                if s.get("dropped_columns"):
+                    prof = prof | {"header_line": serialize_fields(header, prof["sep"],
+                                                                   prof.get("quoting") == "all_nonempty")}
+                write_csv(batches, prof, out)
             elif s["format"] == "parquet":
                 write_parquet(batches, header, out, [c["type"] for c in s["profile"]["columns"]])
             else:

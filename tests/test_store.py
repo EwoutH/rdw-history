@@ -364,3 +364,14 @@ def test_empty_source(tmp_path):
     st.add(f, "voertuigen", snapshot_date="2021-01-01")
     for s in st.log():
         assert st.verify(s["id"])["content_ok"], s["id"]
+
+
+def test_dropped_csv_column_rebuilds(tmp_path):
+    f = tmp_path / "f.csv"
+    f.write_text("Kenteken,Merk,Datum tenaamstelling\n01AB23,KIA,20210101\n02CD34,,20210102\n", "utf-8")
+    st = Store(tmp_path / "store")
+    sid = st.add(f, "voertuigen", snapshot_date="2021-01-02", drop=["Merk"])["id"]
+    out = st.rebuild(sid, tmp_path / "out.csv")
+    assert out.read_text("utf-8") == "Kenteken,Datum tenaamstelling\n01AB23,20210101\n02CD34,20210102\n"
+    r = st.verify(sid)
+    assert r["content_ok"] and not r["file_identical"]
