@@ -178,6 +178,18 @@ Raw files and caches are not in git. The repo commits use the KiM identity.
 5. Query macros and the README, then the first version `store-2026-12-xx` on Hugging Face after review.
 6. The monthly workflow, run once by hand to measure disk space, memory and run time on a 16 GB runner.
 
+## Follow-up work
+
+Not planned yet; in rough order of value.
+
+- **More historical sources.** A Kaggle upload of 2021-03-28 (probably a full voertuigen export, needs a Kaggle API token) and replies to the outreach for older copies, e.g. TNO's monthly files of 2016–2019. Most would be middle inserts.
+- **Replay instead of middle-insert fix-ups.** Replace the in-place updates of later sources (~150 lines in `store.py`) by decoding the later sources, rolling them back, adding the new source and re-adding them, plus a command that rebuilds `latest` from the events. Worth it once few middle inserts are expected.
+- **Interpretation layer.** Views on top of the store that undo the publisher's format changes (date notations, thousands commas, the .sav losses), so that `rdw_changes` shows only real changes, and that parse dates and numbers into typed columns.
+- **Coverage per column.** `rdw_values` gives when a value was set (`since`), not when it was last confirmed. Sources with few columns (brandstof 2025-01-06 has 2) leave values unconfirmed for years; a `confirmed` date per value would show that.
+- **Faster fleet-wide queries.** They take 10–60 s, because each one scans the events up to the date. If the same dates (year-ends) are asked often, precompute their states; measure what people query first.
+- **Serving from the homelab.** Keep one copy on the home server (`hf download` as a monthly job) and serve it with DuckDB's Quack protocol, so other machines query it without a copy. Needs a TLS reverse proxy; check first that a client can call macros defined on the server. Configured in the homelab repo, not here.
+- **Smaller monthly history on Hugging Face.** If the ~1.2 GB a month of rewritten `latest` files matters, stop publishing `latest` and rebuild it from the events (see [Publishing](#publishing-hugging-face)).
+
 ## Settled points
 
 - **Repo name:** `rdw-history` under EwoutH.
