@@ -1,4 +1,4 @@
-"""Command line interface: rdwhist add | rebuild | verify | sources."""
+"""Command line interface: rdwhist add | rebuild | verify | sources | manifest."""
 
 from __future__ import annotations
 
@@ -35,6 +35,7 @@ def main(argv: list[str] | None = None) -> None:
     v.add_argument("source", nargs="*", help="default: all sources")
 
     sub.add_parser("sources", help="print the source log")
+    sub.add_parser("manifest", help="write manifest.json: every store file's size and SHA-256")
 
     args = ap.parse_args(argv)
     st = Store(args.store, sample=getattr(args, "sample", None), memory_limit=args.memory_limit,
@@ -57,6 +58,8 @@ def main(argv: list[str] | None = None) -> None:
             bad += not res["content_ok"]
             print(json.dumps(res))
         raise SystemExit(1 if bad else 0)
+    elif args.cmd == "manifest":
+        print(st.write_manifest())
     elif args.cmd == "sources":
         for s in st.log():
             print(f"{s['id']:45} {s['scope'][:40]:40} {s['rows']:>12,} rows {s['events']:>12,} events")

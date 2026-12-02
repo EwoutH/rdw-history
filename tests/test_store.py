@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import datetime as dt
 import itertools
+import json
 import random
 from pathlib import Path
 
@@ -399,3 +400,12 @@ def test_dropped_csv_column_rebuilds(tmp_path):
     assert out.read_text("utf-8") == "Kenteken,Datum tenaamstelling\n01AB23,20210101\n02CD34,20210102\n"
     r = st.verify(sid)
     assert r["content_ok"] and not r["file_identical"]
+
+
+def test_manifest(tmp_path):
+    sources = make_sources(tmp_path, "voertuigen", 2, 14)
+    st = build(tmp_path / "store", sources, [0, 1])
+    m = json.loads(st.write_manifest().read_text("utf-8"))
+    assert [f["name"] for f in m["files"]] == [p.name for p in st.files()]
+    assert all(f["bytes"] == (st.root / f["name"]).stat().st_size for f in m["files"])
+    assert "manifest.json" not in [f["name"] for f in m["files"]]
