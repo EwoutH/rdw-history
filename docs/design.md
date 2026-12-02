@@ -117,16 +117,17 @@ The full build of the 24 historical sources in date order (2026-12-02, 8 threads
 
 ## Queries
 
-A Python package `rdwhist` on DuckDB:
+DuckDB SQL macros in one file, `rdw.sql`, so the store can be queried from any DuckDB client without a package. The store folder is set first with `SET VARIABLE rdw_store = '…'`. Dates select the sources with a snapshot date on or before them.
 
-- `state_on(dataset, D, columns=None)`: the fleet on date D.
-  - Let F be the latest full source with o ≤ D. The keys alive on D are the keys in F, plus keys that first appear in a partial source with o between F and D.
-  - Each value is the latest event with o ≤ D. Optionally, the result includes the date each key or column was last observed.
-- `changes(dataset, D1, D2, columns=None)`: every change with o in (D1, D2], with the previous value. Format changes by RDW show up as changes. Filtering them out is for the interpretation layer.
-- `rebuild(source)`: as above.
-- `sources()`: the source log as a table.
+- `rdw_fleet(ds, D)`: the keys alive on date D.
+  - Let F be the latest full source with o ≤ D. The keys alive on D are the keys in F, plus keys that first appear in a partial source with o between F and D (`inferred`).
+  - `last_seen` is the snapshot date of the newest source on or before D that has the key.
+- `rdw_coverage(ds, D)`: what D rests on: F and the partial sources after it, with their age on D.
+- `rdw_values(ds, D, cols)`: the value of each column for the keys alive on D, the latest event with o ≤ D, and `since`, the date of the source that set it. One row per key and column; PIVOT gives a table.
+- `rdw_changes(ds, D1, D2, cols)`: every change with o in (D1, D2], with the value before it. Format changes by RDW show up as changes. Filtering them out is for the interpretation layer.
+- `rdw_sources()`, `rdw_latest(ds)`, `rdw_events(ds)`: the source log, `latest` and the events with their source.
 
-The README shows the same queries in plain DuckDB SQL, so the store can be used without the package.
+Rebuilding a source stays in the CLI (`rdwhist rebuild`). A test checks every macro against the generated source rows at every source date.
 
 ## Monthly update (GitHub Actions)
 
@@ -152,6 +153,7 @@ Workflow `check.yml`, on push and PR: run the tests on small synthetic fixtures 
 
 ```
 README.md               what it is, how to download and query
+rdw.sql                 query macros
 docs/design.md          this plan, kept up to date
 sources.jsonl           source log (mirror of the latest release)
 src/rdwhist/            readers, checks, columns, derived rules, content hash, store (encode, decode), cli
@@ -167,7 +169,7 @@ Raw files and caches are not in git. The repo commits use the KiM identity.
 2. Readers, profile, checks and derived-column rules, with tests on fixtures for every format variant. Done.
 3. Encoder and decoder, with tests for lossless rebuilds, insertion order and middle inserts. Done (format 2).
 4. Build the full store locally from the 24 historical sources in `historical.toml`. Done 2026-12-02: all sources check against their file at add, 4 rebuilt and re-read; event and exception counts equal those of the format-1 build for every source they share, except the two that follow a source format 1 didn't have.
-5. Query functions and the README, then the first release `store-2026-12-xx` after review.
+5. Query macros and the README, then the first release `store-2026-12-xx` after review.
 6. The monthly workflow, run once by hand to measure disk space, memory and run time on a 16 GB runner.
 
 ## Settled points
