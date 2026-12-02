@@ -125,6 +125,7 @@ DuckDB SQL macros in one file, `rdw.sql`, so the store can be queried from any D
 - `rdw_changes(ds, D1, D2, cols)`: every change with o in (D1, D2], with the value before it. Format changes by RDW show up as changes. Filtering them out is for the interpretation layer.
 - `rdw_vehicle(ds, kenteken)`: every change of one vehicle. It filters the events on the key range of the kenteken (`rdw_key`, the key code in SQL), so DuckDB reads only the row groups that hold it: a second instead of a scan of every event.
 - `rdw_sources()`, `rdw_latest(ds)`, `rdw_events(ds)`: the source log, `latest` and the events with their source.
+- `rdw_date(v)` and `rdw_number(v, source)`: parse a value. Dates are `yyyymmdd`, or `dd/mm/yyyy` in the 2017 .sav source. Numbers depend on the source: a decimal point or comma and no thousands separator, except a thousands comma in voertuigen 2019-07-20, Dutch notation in voertuigen 2026-09-02, and the .sav source, whose thousands comma was read as a decimal point. `rdw_values` returns each value's `source`, `rdw_changes` and `rdw_vehicle` also the `before_source`. A new notation in a later source needs a line in `rdw_number`.
 
 Rebuilding a source stays in the CLI (`rdwhist rebuild`). A test checks every macro against the generated source rows at every source date.
 
@@ -184,7 +185,7 @@ Not planned yet; in rough order of value.
 
 - **More historical sources.** A Kaggle upload of 2021-03-28 (probably a full voertuigen export, needs a Kaggle API token) and replies to the outreach for older copies, e.g. TNO's monthly files of 2016–2019. Most would be middle inserts.
 - **Replay instead of middle-insert fix-ups.** Replace the in-place updates of later sources (~150 lines in `store.py`) by decoding the later sources, rolling them back, adding the new source and re-adding them, plus a command that rebuilds `latest` from the events. Worth it once few middle inserts are expected.
-- **Interpretation layer.** Views on top of the store that undo the publisher's format changes (date notations, thousands commas, the .sav losses), so that `rdw_changes` shows only real changes, and that parse dates and numbers into typed columns.
+- **Interpretation layer.** `rdw_date` and `rdw_number` parse values; still open are views that give typed columns directly and a `rdw_changes` that leaves out changes of notation only (99% of the changes of `massa_rijklaar`).
 - **Coverage per column.** `rdw_values` gives when a value was set (`since`), not when it was last confirmed. Sources with few columns (brandstof 2025-01-06 has 2) leave values unconfirmed for years; a `confirmed` date per value would show that.
 - **Faster fleet-wide queries.** They take 10–60 s, because each one scans the events up to the date. If the same dates (year-ends) are asked often, precompute their states; measure what people query first.
 - **Serving from the homelab.** Keep one copy on the home server (`hf download` as a monthly job) and serve it with DuckDB's Quack protocol, so other machines query it without a copy. Needs a TLS reverse proxy; check first that a client can call macros defined on the server. Configured in the homelab repo, not here.

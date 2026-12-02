@@ -103,3 +103,25 @@ def test_vehicle(tmp_path, dataset, seed):
         assert sorted(con.sql(q + f"rdw_vehicle('{dataset}', '{k}')").fetchall(), key=str) == sorted(
             con.sql(q + f"rdw_changes('{dataset}', '1900-01-01', '2100-01-01', {cols}) WHERE kenteken = '{k}'"
                     ).fetchall(), key=str), k
+
+
+def test_parsing(tmp_path):
+    """rdw_date and rdw_number on every notation the historical sources use."""
+    build(tmp_path / "store", make_sources(tmp_path, "voertuigen", 1, 17), [0])
+    con = connect(tmp_path / "store")
+    dates = [("20241125", "2024-11-25"), ("12/05/2004", "2004-05-12"), ("2024-11-25", None), ("", None), (None, None)]
+    for v, want in dates:
+        got = con.execute("SELECT rdw_date(?)::VARCHAR", [v]).fetchall()[0][0]
+        assert got == want, v
+    numbers = [
+        ("1476", "voertuigen-2026-09-28-api", 1476), ("5.8", "brandstof-2019-07-20", 5.8),
+        ("5.123", "brandstof-2024-09-12", 5.123), ("1,476", "brandstof-2026-06-17", 1.476),
+        ("2,320", "voertuigen-2019-07-20", 2320), ("120,500", "voertuigen-2019-07-20", 120500),
+        ("0.01", "voertuigen-2019-07-20", 0.01), ("8.252", "voertuigen-2026-09-02", 8252),
+        ("0,04", "voertuigen-2026-09-02", 0.04), ("1.968", "voertuigen-2017-11-30-sav", 1968),
+        ("1.16", "voertuigen-2017-11-30-sav", 1160), ("99.6", "voertuigen-2017-11-30-sav", 99600),
+        ("499", "voertuigen-2017-11-30-sav", 499), ("N.v.t.", "voertuigen-2024-09-12", None),
+        (None, "voertuigen-2024-09-12", None),
+    ]
+    for v, source, want in numbers:
+        assert con.execute("SELECT rdw_number(?, ?)", [v, source]).fetchall()[0][0] == want, (v, source)

@@ -5,8 +5,9 @@
 --                                                  this file is read locally, also for an hf:// store
 --
 -- ds is 'voertuigen' or 'brandstof'; d, d1, d2 are dates; cols is a list of column names, e.g. ['merk'].
--- Every value is text, as in the source files. Derived columns (*_dt, api_*) are not stored: compute
--- them from their base column. A date uses the sources with a snapshot date on or before it.
+-- Every value is text, as in the source files; rdw_date and rdw_number (at the end) parse them.
+-- Derived columns (*_dt, api_*) are not stored: compute them from their base column. A date uses the
+-- sources with a snapshot date on or before it.
 
 -- The source log: one row per source, with its order o within the dataset and its column names.
 CREATE OR REPLACE MACRO rdw_sources() AS TABLE
@@ -59,22 +60,25 @@ CREATE OR REPLACE MACRO rdw_fleet(ds, d) AS TABLE
     WHERE m.v_base = '1' OR m.o_first > (SELECT o FROM f);
 
 -- The values on d of the keys alive on d, one row per key and column in cols (PIVOT for a table).
--- since: the snapshot date of the source that set the value. A value is null if no source had it.
+-- since and source: the snapshot date and id of the source that set the value. A value is null if no
+-- source had it.
 CREATE OR REPLACE MACRO rdw_values(ds, d, cols) AS TABLE
-    WITH v AS (SELECT key, col, arg_max_null(v, o) AS v, max(snapshot_date) AS since
+    WITH v AS (SELECT key, col, arg_max_null(v, o) AS v, max(snapshot_date) AS since, arg_max(source, o) AS source
                FROM rdw_events(ds) WHERE list_contains(cols, col) AND snapshot_date <= d::DATE
                GROUP BY key, col)
-    SELECT f.* EXCLUDE (last_seen, inferred), v.col, v.v, v.since
+    SELECT f.* EXCLUDE (last_seen, inferred), v.col, v.v, v.since, v.source
     FROM rdw_fleet(ds, d) f JOIN v USING (key);
 
 -- Every change of a column in cols by a source with a snapshot date in (d1, d2], with the value
--- before it (null for a key or column seen for the first time). Changes of format by RDW show up too.
+-- before it (null for a key or column seen for the first time) and the source of that value. Changes
+-- of format by RDW show up too: parse before and after, each with its own source, to see real changes.
 CREATE OR REPLACE MACRO rdw_changes(ds, d1, d2, cols) AS TABLE
     WITH e AS (SELECT key, col, source, snapshot_date, v,
-                      lag(v) OVER (PARTITION BY key, col ORDER BY o) AS before
+                      lag(v) OVER (PARTITION BY key, col ORDER BY o) AS before,
+                      lag(source) OVER (PARTITION BY key, col ORDER BY o) AS before_source
                FROM rdw_events(ds) WHERE list_contains(cols, col) AND snapshot_date <= d2::DATE)
     SELECT COLUMNS(lambda c: c IN ('key', 'kenteken', 'brandstof_omschrijving', 'occurrence')),
-           e.col, e.source, e.snapshot_date, e.before, e.v AS after
+           e.col, e.source, e.snapshot_date, e.before, e.before_source, e.v AS after
     FROM e JOIN rdw_latest(ds) l USING (key)
     WHERE e.snapshot_date > d1::DATE;
 
@@ -92,11 +96,32 @@ CREATE OR REPLACE MACRO rdw_key(kenteken) AS
 -- Reads only the row groups of that key, so it takes a second or so.
 CREATE OR REPLACE MACRO rdw_vehicle(ds, kenteken) AS TABLE
     WITH e AS (SELECT key, col, source, snapshot_date, v,
-                      lag(v) OVER (PARTITION BY key, col ORDER BY o) AS before
+                      lag(v) OVER (PARTITION BY key, col ORDER BY o) AS before,
+                      lag(source) OVER (PARTITION BY key, col ORDER BY o) AS before_source
                FROM rdw_events(ds)
                WHERE key BETWEEN rdw_key(kenteken) * (CASE WHEN ds = 'brandstof' THEN 4294967296 ELSE 1 END)::UBIGINT
                              AND (rdw_key(kenteken) + 1) * (CASE WHEN ds = 'brandstof' THEN 4294967296 ELSE 1 END)::UBIGINT - 1)
     SELECT COLUMNS(lambda c: c IN ('kenteken', 'brandstof_omschrijving', 'occurrence')),
-           e.col, e.source, e.snapshot_date, e.before, e.v AS after
+           e.col, e.source, e.snapshot_date, e.before, e.before_source, e.v AS after
     FROM e JOIN rdw_latest(ds) l USING (key)
     ORDER BY ALL;
+
+-- A date value as a DATE: yyyymmdd, or dd/mm/yyyy (the 2017 .sav source). Anything else gives null.
+CREATE OR REPLACE MACRO rdw_date(v) AS
+    CASE WHEN regexp_full_match(v, '\d{8}') THEN try_strptime(v, '%Y%m%d')
+         WHEN regexp_full_match(v, '\d{2}/\d{2}/\d{4}') THEN try_strptime(v, '%d/%m/%Y') END::DATE;
+
+-- A number value as a DOUBLE, read in the notation of the source it came from (the source or
+-- before_source column of the macros above). Sources write a decimal point or comma and no thousands
+-- separator, except three: voertuigen-2019-07-20 has a comma for thousands (2,320); voertuigen-2026-09-02
+-- has a point for thousands and a comma for decimals (8.252, 0,04); in voertuigen-2017-11-30-sav the
+-- thousands comma was read as a decimal point, so there a value with a point is in thousands (1.16 is
+-- 1160; its only numbers with a point are whole numbers). Anything that isn't a number gives null.
+CREATE OR REPLACE MACRO rdw_number(v, source) AS
+    CASE source
+        WHEN 'voertuigen-2019-07-20' THEN try_cast(replace(v, ',', '') AS DOUBLE)
+        WHEN 'voertuigen-2026-09-02' THEN try_cast(replace(replace(v, '.', ''), ',', '.') AS DOUBLE)
+        WHEN 'voertuigen-2017-11-30-sav'
+            THEN (try_cast(v AS DECIMAL(38, 10)) * CASE WHEN contains(v, '.') THEN 1000 ELSE 1 END)::DOUBLE
+        ELSE try_cast(replace(v, ',', '.') AS DOUBLE)
+    END;

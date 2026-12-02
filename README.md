@@ -61,9 +61,9 @@ The datasets are `'voertuigen'` (one row per kenteken) and `'brandstof'` (one ro
 | Macro | Gives |
 |---|---|
 | `rdw_fleet(ds, date)` | The vehicles registered on a date: `kenteken` (and for brandstof `brandstof_omschrijving`), `last_seen`, `inferred` |
-| `rdw_values(ds, date, cols)` | The value of each column in `cols` on that date, one row per vehicle and column, with `since`: the date of the source that set it |
-| `rdw_changes(ds, date1, date2, cols)` | Every change of these columns after `date1` up to `date2`, with the value `before` and `after` |
-| `rdw_vehicle(ds, kenteken)` | The full history of one vehicle: every change of every column, with `before` and `after`, in a second |
+| `rdw_values(ds, date, cols)` | The value of each column in `cols` on that date, one row per vehicle and column, with `since` and `source`: the date and id of the source that set it |
+| `rdw_changes(ds, date1, date2, cols)` | Every change of these columns after `date1` up to `date2`, with the value `before` and `after` and the source of each |
+| `rdw_vehicle(ds, kenteken)` | The full history of one vehicle: every change of every column, with `before` and `after` and their sources, in a second |
 | `rdw_coverage(ds, date)` | The sources a date rests on and their age on that date |
 | `rdw_sources()` | The sources, with their snapshot date, scope, row count and columns |
 | `rdw_latest(ds)` | Every vehicle ever seen, with the latest value of each column |
@@ -93,9 +93,18 @@ The colour history of one vehicle:
 SELECT snapshot_date, before, after FROM rdw_vehicle('voertuigen', '06DFJH') WHERE col = 'eerste_kleur';
 ```
 
-On the full store, a query for one vehicle takes about a second; queries over the whole fleet take 10 to 60 seconds on a laptop. To reuse a result, write it to a file: `COPY (...) TO 'fleet_2023.parquet'`.
+On the full store, a query for one vehicle takes about a second; queries over the whole fleet take 10 seconds to 2 minutes on a laptop, depending on the number of columns. To reuse a result, write it to a file: `COPY (...) TO 'fleet_2023.parquet'`.
 
-Column names are those of the current RDW API (`merk`, `datum_eerste_toelating`, …); older headers are mapped to them. Every value is text, exactly as in the source file, so dates look like `20200630` and numbers like `1,5` depending on the source. The derived columns (`*_dt` and `api_*`) are not stored: compute them from their base column.
+Column names are those of the current RDW API (`merk`, `datum_eerste_toelating`, …); older headers are mapped to them. The derived columns (`*_dt` and `api_*`) are not stored: compute them from their base column.
+
+Every value is text, exactly as in the source file, and the notation differs between sources: `1,476` is 1476 kg in the export of 2019 but 1.476 in the brandstof export of June 2026, and the 2017 file writes dates as `30/08/2017`. `rdw_date(v)` and `rdw_number(v, source)` parse every notation in the store, given the `source` that `rdw_values`, `rdw_changes` and `rdw_vehicle` return with each value (and `before_source` for the value before a change):
+
+```sql
+SELECT kenteken, rdw_number(v, source) AS massa_rijklaar
+FROM rdw_values('voertuigen', '2024-09-12', ['massa_rijklaar']);
+```
+
+Parse before comparing: of the 17 million changes of `massa_rijklaar`, 99% are only a new notation. `rdw_latest` has no source per value, so parse values from `rdw_values` instead.
 
 ## What a date means
 
@@ -107,6 +116,10 @@ The store holds snapshots, not a register of events, so a date's answer is only 
 - Changes include changes of format by RDW, such as a new notation for a date. They are stored as observed: the store never corrects values.
 
 On 31 December 2023, for example, the voertuigen fleet rests on the full export of 25 January 2022, 705 days old, plus the vehicles new in a partial copy of 7 May 2023.
+
+For characteristics that don't change, such as mass or the date of first registration, a nearby full source can be a better basis than the one before your date. Then query on that source's date (`rdw_sources()` lists them) and keep the vehicles first registered before your date. For 1 January 2024, the full export of 12 September 2024 is closer than that of January 2022; it misses only the vehicles that left in between.
+
+Registered is not the same as on the road: a full source includes exported and uninsured vehicles. `export_indicator = 'Nee'` and `wam_verzekerd = 'Ja'` select the vehicles in use; in the export of 12 September 2024 that leaves 9.4 of 10.4 million passenger cars.
 
 ## Sources
 
