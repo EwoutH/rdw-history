@@ -2,7 +2,7 @@
 
 Usage:
     python scripts/build_historical.py --raw-dir <RDW folder> --store build/sample100 --sample 100
-        [--order chrono|reverse|shuffle:<seed>] [--report report.json] [--memory-limit 12GB]
+        [--order chrono|reverse|shuffle:<seed>] [--report report.json] [--memory-limit 12GB] [--resume]
 """
 
 from __future__ import annotations
@@ -32,6 +32,7 @@ def main() -> None:
                     help="cache of staged source files, shared between builds")
     ap.add_argument("--registry", type=Path, default=ROOT / "historical.toml")
     ap.add_argument("--no-verify", action="store_true")
+    ap.add_argument("--resume", action="store_true", help="skip sources whose file is already in the store")
     args = ap.parse_args()
 
     reg = tomllib.loads(args.registry.read_text("utf-8"))["source"]
@@ -51,9 +52,13 @@ def main() -> None:
     elif args.order.startswith("shuffle:"):
         random.Random(int(args.order.split(":")[1])).shuffle(order)
 
+    done = {(s["dataset"], s["file"]) for s in st.log()} if args.resume else set()
     t_all = time.time()
     for i in order:
         r = reg[i]
+        if (r["dataset"], Path(r["file"]).name) in done:
+            print(f"   skip  {Path(r['file']).name} (already in the store)", flush=True)
+            continue
         t0 = time.time()
         line = st.add(args.raw_dir / r["file"], r["dataset"], tag=r.get("tag"), scope=r["scope"],
                       download_date=r.get("download_date"), snapshot_date=pairs.get(r.get("pair")),
