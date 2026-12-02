@@ -113,7 +113,7 @@ Voertuigen: `kenteken`, unique in every source (a duplicate is rejected). Brands
 
 ## Performance
 
-Format 2 adds a newest source in 1.5–4 minutes (voertuigen ~16M rows × 96 columns: about 4 minutes; brandstof: 1.5 minutes), most of it writing `latest` and checking the decoded source against the file. Peak memory is about 15 GiB with 8 threads: each thread holds whole columns, so fewer threads use less memory. A middle insert also rewrites the events of the later sources it affects and checks them, so it takes longer. Format 1, which joined and sorted in DuckDB once per column, needed 8–109 minutes per source; it was replaced on 2026-12-02 (details in git history).
+The full build of the 24 historical sources in date order (2026-12-02, 8 threads, every source the newest when added) took 68 minutes: 3.5–5.5 minutes per voertuigen source, 1.5–2.5 per brandstof source, most of it writing `latest` and checking the decoded source against the file. Peak memory was 10.7 GiB; each thread holds whole columns, so fewer threads use less memory. The store is 3.5 GB, of which voertuigen `latest` is 0.9 GB and the largest event file (the 2017 .sav, the first voertuigen source) 0.6 GB. Rebuilding and re-reading a source takes 15 s to 5 minutes. A middle insert also rewrites the events of the later sources it affects and checks them, so it takes longer. Format 1, which joined and sorted in DuckDB once per column, needed 8–109 minutes per source; it was replaced on 2026-12-02 (details in git history).
 
 ## Queries
 
@@ -144,7 +144,7 @@ Workflow `monthly.yml`, on `cron: 17 4 1-4 * *` and on manual dispatch: 05:17 Am
 7. Commit the new `sources.jsonl` lines to `main` through the GitHub API, so the commit is signed by GitHub. The release is authoritative. If this commit fails, the next run restores it from the release.
 8. Prune old releases (see below).
 
-Every release contains the complete store. A user needs one release, and any later release holds everything an earlier one does. Retention: keep the first release of each year and the 3 most recent releases; delete the others, with their tags. The recent ones allow a rollback if a release turns out to be wrong; the yearly ones are fixed reference points that can be cited. Release assets are flat, so files are named `<dataset>__<table>[__<source>].parquet`. Every file stays below the 2 GiB asset limit: the largest event file is the first full voertuigen source at ~0.5 GB (measured: 2022 alone, 461 MB), and `latest` for voertuigen is ~0.6–1 GB. A release is about 4.3 GB, estimated from the 1% sample of all 23 historical sources (4.7 GB before `:id` and `:version` of the SODA JSON source were dropped).
+Every release contains the complete store. A user needs one release, and any later release holds everything an earlier one does. Retention: keep the first release of each year and the 3 most recent releases; delete the others, with their tags. The recent ones allow a rollback if a release turns out to be wrong; the yearly ones are fixed reference points that can be cited. Release assets are flat, so files are named `<dataset>__<table>[__<source>].parquet`. Every file stays below the 2 GiB asset limit: the largest are voertuigen `latest` (0.9 GB) and the event file of the first voertuigen source (0.6 GB). The store of the 24 historical sources is 3.5 GB.
 
 Workflow `check.yml`, on push and PR: run the tests on small synthetic fixtures and check `sources.jsonl` against its schema.
 
@@ -166,7 +166,7 @@ Raw files and caches are not in git. The repo commits use the KiM identity.
 1. Repo with this plan. Done.
 2. Readers, profile, checks and derived-column rules, with tests on fixtures for every format variant. Done.
 3. Encoder and decoder, with tests for lossless rebuilds, insertion order and middle inserts. Done (format 2).
-4. Build the full store locally from the 24 historical sources in `historical.toml`, in date order, verify a sample of sources, and compare event counts with the format-1 build (`build/full`, 22 sources).
+4. Build the full store locally from the 24 historical sources in `historical.toml`. Done 2026-12-02: all sources check against their file at add, 4 rebuilt and re-read; event and exception counts equal those of the format-1 build for every source they share, except the two that follow a source format 1 didn't have.
 5. Query functions and the README, then the first release `store-2026-12-xx` after review.
 6. The monthly workflow, run once by hand to measure disk space, memory and run time on a 16 GB runner.
 
