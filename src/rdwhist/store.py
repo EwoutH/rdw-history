@@ -1,17 +1,18 @@
 """The history store (format 2): sources encoded as cell-change events, decoded back.
 
-Layout under the store root, per dataset (voertuigen, brandstof):
+Files in the store folder, which is flat so that a release is a store as is; per dataset
+(voertuigen, brandstof):
 
-    <dataset>/events/<source>.parquet      col, key, v, sorted by (col, key): where the source's value
-                                           differs from the state just before it in order o. The
-                                           pseudo-column @in holds membership changes ('1': the key is
-                                           in this source and wasn't in the one before; null: the
-                                           reverse).
-    <dataset>/exceptions/<source>.parquet  col, key, v: derived-column cells where the rule fails
-    <dataset>/latest.parquet               key, key columns, latest value per column, last_seen, alive
-    brandstof/fuels.parquet                code, brandstof_omschrijving: codes used in brandstof keys
-    sources.jsonl                          one line per source
-    store.json                             format version and sample modulus
+    <dataset>__events__<source>.parquet      col, key, v, sorted by (col, key): where the source's
+                                             value differs from the state just before it in order o.
+                                             The pseudo-column @in holds membership changes ('1': the
+                                             key is in this source and wasn't in the one before;
+                                             null: the reverse).
+    <dataset>__exceptions__<source>.parquet  col, key, v: derived-column cells where the rule fails
+    <dataset>__latest.parquet                key, key columns, latest value per column, last_seen, alive
+    brandstof__fuels.parquet                 code, brandstof_omschrijving: codes used in brandstof keys
+    sources.jsonl                            one line per source
+    store.json                               format version and sample modulus
 
 `key` is a uint64 that sorts like the key itself (see `kenteken_codes`), and every file is sorted by it,
 so adding, decoding and hashing walk sorted columns side by side, one column at a time.
@@ -465,24 +466,20 @@ class Store:
     # --- paths ------------------------------------------------------------------------------------
 
     def _events(self, ds: str, sid: str) -> Path:
-        return self.root / ds / "events" / f"{sid}.parquet"
+        return self.root / f"{ds}__events__{sid}.parquet"
 
     def _exceptions(self, ds: str, sid: str) -> Path:
-        return self.root / ds / "exceptions" / f"{sid}.parquet"
+        return self.root / f"{ds}__exceptions__{sid}.parquet"
 
     def _latest(self, ds: str) -> Path:
-        return self.root / ds / "latest.parquet"
+        return self.root / f"{ds}__latest.parquet"
 
     @property
     def _fuels_file(self) -> Path:
-        return self.root / "brandstof" / "fuels.parquet"
+        return self.root / "brandstof__fuels.parquet"
 
     def files(self) -> list[Path]:
-        out = [self.root / "store.json", self.log_file]
-        for ds in DATASETS:
-            d = self.root / ds
-            if d.exists():
-                out += sorted(d.rglob("*.parquet"))
+        out = [self.root / "store.json", self.log_file] + sorted(self.root.glob("*.parquet"))
         return [p for p in out if p.exists()]
 
     def fuels(self) -> dict[str | None, int]:

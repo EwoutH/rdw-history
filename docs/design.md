@@ -34,12 +34,12 @@ The store never repairs values. Publisher recodings, format changes and the .sav
 
 Every key is a `uint64` that sorts like the key itself (see [Keys](#keys)), and every file is sorted by it. Adding, decoding and hashing then line up sorted columns by binary search, one column at a time, with no joins and no sorts.
 
-Per dataset (`voertuigen`, `brandstof`), all files are parquet with zstd compression. `store.json` holds the format version and, for a test store, the sample modulus (a store built from the 1/N of kentekens with `md5_number(kenteken) % N = 0`).
+The store is one flat folder, so that a release, whose assets can't be in folders, is a store as is. Per dataset (`voertuigen`, `brandstof`), all files are parquet with zstd compression, named `<dataset>__<table>[__<source>].parquet`, e.g. `voertuigen__events__voertuigen-2019-07-20.parquet`. `store.json` holds the format version and, for a test store, the sample modulus (a store built from the 1/N of kentekens with `md5_number(kenteken) % N = 0`).
 
 | File | Columns | Notes |
 |---|---|---|
-| `events/<source>` | `col, key, v`, sorted by `(col, key)` | One row where this source observed a value different from the state just before it in order *o*: the latest earlier observation of that (key, column), or null if there is none. A (key, column) without events decodes as null. `v` is the exact string from the reader. Derived columns are excluded. The pseudo-column `@in` holds membership: `1` where the key is in this source and was not in the source before it, null where it was and no longer is. |
-| `exceptions/<source>` | `col, key, v` | Derived-column cells where the rule doesn't hold. Usually empty. |
+| `events__<source>` | `col, key, v`, sorted by `(col, key)` | One row where this source observed a value different from the state just before it in order *o*: the latest earlier observation of that (key, column), or null if there is none. A (key, column) without events decodes as null. `v` is the exact string from the reader. Derived columns are excluded. The pseudo-column `@in` holds membership: `1` where the key is in this source and was not in the source before it, null where it was and no longer is. |
+| `exceptions__<source>` | `col, key, v` | Derived-column cells where the rule doesn't hold. Usually empty. |
 | `latest` | `key`, the key columns, one column per stored column, `last_seen`, `alive`; sorted by `key` | Every key ever seen. One column per stored column: the value in the newest source that stores the column and has the key, which is the state the events give. Derived columns are left out, since they follow from their base column; a column that some sources store and others derive holds the stored values only. `alive` follows the rule for the most recent date. Used by ingest as the state before a new newest source, by SQL users as the key table, and as the ready-made "latest" table. It follows from the sources and could be rebuilt from them. |
 | `fuels` (brandstof) | `code uint32, brandstof_omschrijving` | The fuel descriptions in the brandstof keys, by code (see [Keys](#keys)). |
 
@@ -144,7 +144,7 @@ Workflow `monthly.yml`, on `cron: 17 4 1-4 * *` and on manual dispatch: 05:17 Am
 7. Commit the new `sources.jsonl` lines to `main` through the GitHub API, so the commit is signed by GitHub. The release is authoritative. If this commit fails, the next run restores it from the release.
 8. Prune old releases (see below).
 
-Every release contains the complete store. A user needs one release, and any later release holds everything an earlier one does. Retention: keep the first release of each year and the 3 most recent releases; delete the others, with their tags. The recent ones allow a rollback if a release turns out to be wrong; the yearly ones are fixed reference points that can be cited. Release assets are flat, so files are named `<dataset>__<table>[__<source>].parquet`. Every file stays below the 2 GiB asset limit: the largest are voertuigen `latest` (0.9 GB) and the event file of the first voertuigen source (0.6 GB). The store of the 24 historical sources is 3.5 GB.
+Every release contains the complete store. A user needs one release, and any later release holds everything an earlier one does. Retention: keep the first release of each year and the 3 most recent releases; delete the others, with their tags. The recent ones allow a rollback if a release turns out to be wrong; the yearly ones are fixed reference points that can be cited. The assets are the files of the store folder. Every file stays below the 2 GiB asset limit: the largest are voertuigen `latest` (0.9 GB) and the event file of the first voertuigen source (0.6 GB). The store of the 24 historical sources is 3.5 GB.
 
 Workflow `check.yml`, on push and PR: run the tests on small synthetic fixtures and check `sources.jsonl` against its schema.
 
