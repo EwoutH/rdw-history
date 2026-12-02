@@ -17,14 +17,25 @@ Every downloaded file is checked against the release's `manifest.json` before it
 
 ## Query
 
-Open DuckDB, point it at the folder and load the macros:
+Open DuckDB in any project, point it at the folder and load the macros:
 
 ```sql
-SET VARIABLE rdw_store = 'store';
-.read store/rdw.sql
+SET VARIABLE rdw_store = '/path/to/rdw-history';
+.read /path/to/rdw-history/rdw.sql
 ```
 
-From Python, the same with `con.execute("SET VARIABLE rdw_store = 'store'")` and `con.execute(open("store/rdw.sql").read())`.
+From Python:
+
+```python
+import duckdb
+from pathlib import Path
+
+store = Path("/path/to/rdw-history")
+con = duckdb.connect()
+con.execute(f"SET VARIABLE rdw_store = '{store.as_posix()}'")
+con.execute((store / "rdw.sql").read_text("utf-8"))
+con.sql("FROM rdw_coverage('voertuigen', '2023-12-31')").show()
+```
 
 The datasets are `'voertuigen'` (one row per kenteken) and `'brandstof'` (one row per kenteken and fuel). The macros:
 
