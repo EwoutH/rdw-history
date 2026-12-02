@@ -1,6 +1,6 @@
 -- Query macros for an rdw-history store, tested with DuckDB 2.0.1.
 --
---   SET VARIABLE rdw_store = 'path/to/store';   -- the folder with sources.jsonl and the parquet files
+--   SET VARIABLE rdw_store = 'path/to/store';   -- the store folder, or 'hf://datasets/EwoutH/rdw-history[@tag]'
 --   .read rdw.sql                               -- or run this file's text from any DuckDB client
 --
 -- ds is 'voertuigen' or 'brandstof'; d, d1, d2 are dates; cols is a list of column names, e.g. ['merk'].
