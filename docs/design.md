@@ -34,7 +34,7 @@ The store never repairs values. Publisher recodings, format changes and the .sav
 
 Format 2 replaces format 1 (2026-12-02). Format 1 spent most of its time joining and sorting: its `key_id`s were handed out in the order keys were first seen, so every step that needs key order sorted again, once per column. See [Scaling](#scaling).
 
-Every key is a `uint64` that sorts like the key itself (see [Keys](#keys)), and every file is sorted by it. Adding, decoding and hashing then walk sorted columns side by side, a chunk of key range at a time, with no joins and no sorts.
+Every key is a `uint64` that sorts like the key itself (see [Keys](#keys)), and every file is sorted by it. Adding, decoding and hashing then line up sorted columns by binary search, one column at a time, with no joins and no sorts.
 
 Per dataset (`voertuigen`, `brandstof`), all files are parquet with zstd compression. `store.json` holds the format version and, for a test store, the sample modulus (a store built from the 1/N of kentekens with `md5_number(kenteken) % N = 0`).
 
@@ -43,9 +43,9 @@ Per dataset (`voertuigen`, `brandstof`), all files are parquet with zstd compres
 | `events/<source>` | `col, key, v`, sorted by `(col, key)` | One row where this source observed a value different from the state just before it in order *o*: the latest earlier observation of that (key, column), or null if there is none. A (key, column) without events decodes as null. `v` is the exact string from the reader. Derived columns are excluded. The pseudo-column `@in` holds membership: `1` where the key is in this source and was not in the source before it, null where it was and no longer is. |
 | `exceptions/<source>` | `col, key, v` | Derived-column cells where the rule doesn't hold. Usually empty. |
 | `latest` | `key`, the key columns, one column per canonical column, `last_seen`, `alive`; sorted by `key` | Every key ever seen, with the latest known value per column. `alive` follows the rule for the most recent date. Used by ingest as the state before a new newest source, by SQL users as the key table, and as the ready-made "latest" table. |
-| `fuels` (brandstof) | `code uint16, brandstof_omschrijving` | Append-only codes for the fuel descriptions in the brandstof key; code 0 is null. |
+| `fuels` (brandstof) | `code uint32, brandstof_omschrijving` | The fuel descriptions in the brandstof keys, by code (see [Keys](#keys)). |
 
-The event file layout is the one measured for format 1 (`key` delta-encoded, `col` and `v` dictionary-encoded, zstd, row groups of 1M rows), so a query on a few columns skips the other columns' row groups. Row-group statistics on `key` also let a chunk of key range read only its own row groups.
+The event file layout is the one measured for format 1 (`key` delta-encoded, `col` and `v` dictionary-encoded, zstd, row groups of 1M rows), so a query on a few columns skips the other columns' row groups.
 
 `sources.jsonl` has one JSON line per source:
 
@@ -78,7 +78,7 @@ The column hashes run in parallel and need no rows assembled: on voertuigen 2024
 
 Voertuigen: `kenteken`, unique in every source (a duplicate is rejected). Brandstof: `(kenteken, brandstof_omschrijving)` repeats in three rows of the historical files, each time the same fuel under two volgnummers (2019-07: ZF557V LPG as 2 and 3; 2020-01: ZG533B Elektriciteit, 22NJF4 LPG). Rather than reject a whole file for one row, the store key has a third part, `occurrence`: 1 for the first row of a (kenteken, omschrijving) in volgnummer order, 2 for the second, and so on. It is 1 in every other row, so sources without volgnummer key exactly as before. The log notes how many repeats a source has. `brandstof_omschrijving` can be empty (0–4 rows per file); keys compare it null-safely.
 
-**Key codes.** A kenteken is 6 characters from `[0-9A-Z]` (all 22.0M kentekens in the historical sources are; the check rejects any other). Read as a base-36 number with digits `0`–`9`, `A`–`Z`, it is below 36⁶ ≈ 2.2 × 10⁹ and sorts exactly like the string. The `key` of a voertuigen row is that number. A brandstof row's `key` is `kenteken code × 2²⁴ + fuel code × 2⁸ + occurrence`. Fuel codes follow first appearance, not the alphabet, so content order (by omschrijving within a kenteken) differs from store order only inside one kenteken; decoding sorts those few rows. No table is needed to map keys: `kenteken` is computed from the code, and `latest` lists every key with its key columns.
+**Key codes.** A kenteken is 1–6 characters from `[0-9A-Z]` (all 22.0M kentekens in the historical sources have 6; the check rejects any other). Its code is a base-37 number with digits 1–36 for `0`–`9`, `A`–`Z` and 0 as padding at the end, so it is below 37⁶ ≈ 2.6 × 10⁹ and sorts exactly like the string. The `key` of a voertuigen row is that code. A brandstof row's `key` is `kenteken code × 2³² + fuel code × 2⁸ + occurrence`, where the fuel code is the first 24 bits of the SHA-256 of the omschrijving (0 for null; a clash with a known description is an error). Keys then depend only on the row, not on the store, so the same sources give the same files in any order. Fuel codes don't follow the alphabet, so content order (by omschrijving within a kenteken) differs from store order only inside one kenteken; decoding sorts those few rows. `kenteken` is computed from the code, and `latest` lists every key with its key columns.
 
 ## Ingest
 
@@ -99,8 +99,8 @@ Voertuigen: `kenteken`, unique in every source (a duplicate is rejected). Brands
    - for a source registered as `full`, the row count is more than 0.5% below the API count;
    - a kenteken is empty, or the key is not unique.
 3. **Map** headers to canonical columns and check the derived-column rules. A `*_dt` column gets the `date_dt` rule if its date column is in the source and one of the known notations matches more than half of a sample of 5,000 filled rows. An `api_*` column gets the `constant` rule if one value fills at least half the rows. Cells where a rule fails become exceptions.
-4. **Sort.** Compute the key codes, sort them once, and write the staged source again in key order, one file per column in row groups of 1M rows. This is the only full pass over the source; it is cached with the staged copy.
-5. **Encode.** For each column, walk the source and the state just before it side by side in chunks of key range, and write the cells that differ as events; `@in` the same way. The state before a newest source is `latest`; before a source in the middle, it is decoded from the earlier events. A middle insert then walks the later sources in order to update the next observer of each (key, column) the new source changed: that source gains an event where its value now differs from the one before it, and loses one where its event now repeats the new value. Finally `latest` is merged with the changes that no later source observes. Columns run in parallel; chunks keep memory independent of the source size.
+4. **Sort.** Compute the key codes and sort them once (2–4 s for 16M rows). Each column is then read from the staged copy on its own and put in key order with that permutation.
+5. **Encode.** For each column, line up the source and the state just before it by key, and write the cells that differ as events; `@in` the same way. The state before a newest source is `latest`; before a source in the middle, it is decoded from the earlier events. A middle insert then walks the later sources in order to update the next observer of each (key, column) the new source changed: that source gains an event where its value now differs from the one before it, and loses one where its event now repeats the new value. Finally `latest` is merged with the changes that no later source observes. Columns run in parallel (`--threads`, default up to 8); memory grows with the number of threads, one column each.
 6. **Verify.** Decode the source from the store and compare its `content_hash`; after a middle insert, also every source whose events changed. If anything fails, every store file written by this add is restored.
 
 ## Rebuild
@@ -120,7 +120,7 @@ Format 1 ran every column through DuckDB joins and sorts, because its `key_id`s 
 - voertuigen 2024 added to a store with 2022: 74 min to add (of which the decode check 24 min and `latest` 23 min) and 57 min to verify, peak 12.1 GiB at an 8 GB DuckDB limit;
 - the full build of 24 sources in registry order: sources that fall between earlier ones took 37–109 min each, because they rewrite and re-check every later source; sources in date order took 8–32 min. It was stopped after 22 sources, about 9 hours in, with the verify of all sources still ahead.
 
-A prototype of format 2 (`build/prof/proto.py`, numpy and pyarrow, no DuckDB) ran the same case, voertuigen 2024 on 2022: key codes and sort 2–4 s per source; events of all 96 columns in 38 s (8 threads) to 88 s (2 threads); then 2024 decoded from 2022 plus its events. It gave the same 152,871,500 events and the same content hash as format 1. With the column hash this is about 1.5 minutes per source. The prototype holds whole columns in memory and peaked at 8–10 GiB; chunks of key range bring that down to a few GiB.
+A prototype of format 2 (`build/prof/proto.py`, numpy and pyarrow, no DuckDB) ran the same case, voertuigen 2024 on 2022: key codes and sort 2–4 s per source; events of all 96 columns in 38 s (8 threads) to 88 s (2 threads); then 2024 decoded from 2022 plus its events. It gave the same 152,871,500 events and the same content hash as format 1. With the column hash this is about 1.5 minutes per source. The prototype held whole columns in memory and peaked at 8–10 GiB with 4–8 threads; the store does the same, one column per thread, so fewer threads use less memory.
 
 ## Queries
 
@@ -170,14 +170,14 @@ Raw files and caches are not in git. The repo commits use the KiM identity.
 
 ## Build order
 
-Status (2026-12-02): steps 1–3 done in format 1. The full format-1 build (step 4) showed that format was too slow (see [Scaling](#scaling)). It was stopped after 22 of 24 sources; its store, `build/full`, is kept to cross-check event counts. Next: step 4a.
+Status (2026-12-02): steps 1–3 done in format 1. The full format-1 build (step 4) showed that format was too slow (see [Scaling](#scaling)). It was stopped after 22 of 24 sources; its store, `build/full`, is kept to cross-check event counts. Step 4a done: format 2 gives the same event and exception counts as format 1 on the 1% sample of every source (the SODA JSON source differs by its dropped `:id` and `:version`). Next: step 4b.
 
 1. Set up the repo, with this plan as `docs/design.md`.
 2. Readers, profile, checks and derived-column rules, with tests on fixtures for every format variant (BOM, CRLF, `;` with quoting, Dutch numbers, the truncated last line, .sav).
 3. Encoder and decoder (format 1). Tests: lossless rebuilds, shuffled insertion order giving the same content, middle inserts. Run on the 1% sample of all sources.
 4. Download the brandstof file again (done 2026-12-01). Build the full store locally from the 24 historical sources in `historical.toml` and check every source's content hash.
-   - 4a. Format 2: key codes, sorted staging, the column hash, chunked encode and decode, `@in` membership. The existing tests carry over; add tests for key codes (order, the brandstof key) and for chunk boundaries. Check on the 1% sample, then against the 22 sources of the format-1 store: the same event count per source.
-   - 4b. The full build in date order (`build_historical.py --order date`), with a sampled verify.
+   - 4a. Format 2: key codes, the column hash, `@in` membership. The existing tests carry over, with tests for key codes and fuel codes. Check on the 1% sample against format 1: the same event count per source.
+   - 4b. The full build in date order (`build_historical.py`), with a sampled verify; compare its event counts with the 22 sources of the format-1 store.
 5. Write the query functions and the README, then publish the first release `store-2026-12-xx` after your review.
 6. Write the monthly workflow and run it once by hand to measure disk space, memory and run time on a 16 GB runner.
 

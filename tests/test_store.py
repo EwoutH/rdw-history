@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import datetime as dt
 import itertools
-import json
 import random
 from pathlib import Path
 
@@ -14,8 +13,9 @@ import pytest
 
 from rdwhist.checks import CheckError
 from rdwhist.columns import KEYS, canonical
+from rdwhist.content import column_hash
 from rdwhist.readers import serialize_fields
-from rdwhist.store import Store, StoreError
+from rdwhist.store import Store, StoreError, fuel_code, kenteken_codes, kentekens
 
 API = "https://opendata.rdw.nl/resource/3huj-srit.json"
 # (display header, canonical name) pool for voertuigen; some sources use the old header names
@@ -128,27 +128,21 @@ def build(root: Path, sources: list[dict], order: list[int], **kw) -> Store:
     return st
 
 
-def canonical_store(st: Store) -> dict:
-    """Store content independent of key ids and insertion order."""
-    con = st.con
-    out = {"log": sorted((json.dumps({k: v for k, v in s.items()}, sort_keys=True) for s in st.log()))}
-    for ds in ("voertuigen", "brandstof"):
-        kp = st._keys(ds)
-        if not kp.exists():
-            continue
-        kc = ", ".join(f"k.{k}" for k in KEYS[ds])
-        ev = []
-        for s in st.sources(ds):
-            for row in con.sql(f"SELECT {kc}, e.col, e.v FROM '{st._events(ds, s['id'])}' e "
-                               f"JOIN '{kp}' k USING (key_id)").fetchall():
-                ev.append((s["id"],) + tuple(row))
-        out[ds + "_events"] = sorted(ev, key=repr)
-        ids = [s["id"] for s in st.sources(ds)]
-        mem = con.sql(f"SELECT {kc}, m.bits FROM '{st._membership(ds)}' m JOIN '{kp}' k USING (key_id)").fetchall()
-        out[ds + "_membership"] = sorted(((r[:-1], tuple(i for i, b in zip(ids, r[-1]) if b == "1")) for r in mem),
-                                         key=repr)
-        lat = con.sql(f"SELECT * EXCLUDE (key_id) FROM '{st._latest(ds)}'")
-        out[ds + "_latest"] = (lat.columns, sorted(lat.fetchall(), key=repr))
+def store_bytes(st: Store) -> dict:
+    """Every store file's bytes: keys don't depend on insertion order, so neither do the files."""
+    return {str(p.relative_to(st.root)): p.read_bytes() for p in st.files()}
+
+
+def store_events(st: Store, ds: str) -> set:
+    """Cell events as (source id, key columns, col, v), with the keys read back through latest."""
+    lat = pq.read_table(st._latest(ds))
+    keys = dict(zip(lat.column("key").to_pylist(), zip(*(lat.column(k).to_pylist() for k in KEYS[ds]))))
+    out = set()
+    for s in st.sources(ds):
+        t = pq.read_table(st._events(ds, s["id"]))
+        for c, k, v in zip(*(t.column(x).to_pylist() for x in ("col", "key", "v"))):
+            if c != "@in":
+                out.add((s["id"], keys[k], c, v))
     return out
 
 
@@ -182,8 +176,7 @@ def test_roundtrip_and_reference(tmp_path, dataset, seed):
         r = st.verify(s["id"])
         assert r["content_ok"], s["id"]
         assert r["file_identical"] or s["format"] == "parquet", s["id"]
-    got = {(sid, tuple(rest[:-2]), rest[-2], rest[-1]) for (sid, *rest) in canonical_store(st)[dataset + "_events"]}
-    assert got == reference_events(sources, {s["id"]: s["derived"] for s in st.log()})
+    assert store_events(st, dataset) == reference_events(sources, {s["id"]: s["derived"] for s in st.log()})
     assert any(s["derived"] for s in st.log()) or dataset == "brandstof"
 
 
@@ -191,23 +184,23 @@ def test_roundtrip_and_reference(tmp_path, dataset, seed):
 def test_order_independence(tmp_path, seed):
     sources = make_sources(tmp_path, "voertuigen", 5, seed) + make_sources(tmp_path / "..", "brandstof", 3, seed)
     n = len(sources)
-    ref = canonical_store(build(tmp_path / "ref", sources, list(range(n))))
+    ref = store_bytes(build(tmp_path / "ref", sources, list(range(n))))
     rng = random.Random(seed)
     orders = [list(reversed(range(n)))] + [rng.sample(range(n), n) for _ in range(3)]
     for j, order in enumerate(orders):
         st = build(tmp_path / f"s{j}", sources, order)
-        assert canonical_store(st) == ref, order
+        assert store_bytes(st) == ref, order
         for s in st.log():
-            assert st.content_sha256(s["id"]) == s["content_sha256"]
+            assert st.content_hash(s["id"]) == s["content_hash"]
 
 
 def test_every_middle_position(tmp_path):
     sources = make_sources(tmp_path, "voertuigen", 4, 7)
-    ref = canonical_store(build(tmp_path / "ref", sources, [0, 1, 2, 3]))
+    ref = store_bytes(build(tmp_path / "ref", sources, [0, 1, 2, 3]))
     for j, perm in enumerate(itertools.permutations(range(4))):
         if j % 3:
             continue
-        assert canonical_store(build(tmp_path / f"p{j}", sources, list(perm))) == ref, perm
+        assert store_bytes(build(tmp_path / f"p{j}", sources, list(perm))) == ref, perm
 
 
 def test_sample_store(tmp_path):
@@ -229,11 +222,11 @@ def test_rejected_source_leaves_store_unchanged(tmp_path, fixtures):
     with pytest.raises(StoreError, match="already"):
         st.add(sources[0]["path"], "voertuigen", tag="again", snapshot_date="2030-01-01")
     # a failure in the middle of encoding rolls back
-    orig = st._update_latest
-    st._update_latest = lambda *a: (_ for _ in ()).throw(RuntimeError("boom"))
+    orig = st._write_latest
+    st._write_latest = lambda *a: (_ for _ in ()).throw(RuntimeError("boom"))
     with pytest.raises(RuntimeError):
         st.add(fixtures / "bom_lf.csv", "voertuigen", snapshot_date="2018-01-01")
-    st._update_latest = orig
+    st._write_latest = orig
     assert {p: p.read_bytes() for p in st.files()} == before
 
 
@@ -276,7 +269,7 @@ def test_repeated_brandstof_key(tmp_path):
         for s in st.log():
             assert st.verify(s["id"])["content_ok"], s["id"]
         assert any("occur more than once" in n for n in st.source("brandstof-2019-07-20")["notes"])
-        cs = canonical_store(st)
+        cs = store_bytes(st)
         assert ref is None or cs == ref
         ref = cs
     rows = st.con.sql(f"SELECT kenteken, brandstof_omschrijving, occurrence, brandstof_volgnummer "
@@ -308,3 +301,36 @@ def test_jsonl_source_with_key_map(tmp_path):
         assert js["derived"]["datum_tenaamstelling_dt"]["format"] == "%Y-%m-%dT%H:%M:%S.000"
         for s in st.log():
             assert st.verify(s["id"])["content_ok"], s["id"]
+
+
+def test_kenteken_codes():
+    plates = ["0", "00", "000000", "09", "0A", "A", "AA", "AA0000", "AB", "ZZZZZZ", "Z", "12AB34", "1"]
+    codes = kenteken_codes(pa.array(plates))
+    assert [plates[i] for i in codes.argsort()] == sorted(plates)  # the same order as the strings
+    assert kentekens(codes).to_pylist() == plates
+    assert codes.max() < 2**32
+    for bad in ["", "AAAAAAA", "ab1234", "AB-123", None]:
+        with pytest.raises(ValueError):
+            kenteken_codes(pa.array(["AA", bad]))
+
+
+def test_fuel_code_and_column_hash():
+    assert fuel_code(None) == 0 and 0 < fuel_code("Benzine") < 2**24
+    assert fuel_code("Benzine") != fuel_code("Diesel")
+    # null, empty string and a value with the separator bytes all hash differently
+    hs = {column_hash(pa.array(x, pa.string())) for x in ([None], [""], ["a"], ["a", None], ["a", ""], [None, "a"])}
+    assert len(hs) == 6
+
+
+def test_brandstof_keys_many_fuels(tmp_path):
+    """Every (kenteken, omschrijving) pair of a large source is its own key, with occurrence 1."""
+    rng = random.Random(10)
+    fuels = ["Benzine", "Diesel", "Elektriciteit", "LPG", "CNG", "Alcohol", "LNG", "Waterstof"]
+    pairs = sorted({("".join(rng.choice("0123456789BDFGHJKLNPRSTVXZ") for _ in range(6)), rng.choice(fuels))
+                    for _ in range(20000)})
+    p = tmp_path / "b.csv"
+    p.write_text("Kenteken,Brandstof omschrijving\n" + "".join(f"{k},{f}\n" for k, f in pairs), "utf-8")
+    st = Store(tmp_path / "store")
+    st.add(p, "brandstof", snapshot_date="2020-01-01")
+    occ = pq.read_table(st._latest("brandstof"), columns=["occurrence"]).column(0)
+    assert len(occ) == len(pairs) and set(occ.to_pylist()) == {1}

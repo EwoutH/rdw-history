@@ -3,13 +3,15 @@
 from __future__ import annotations
 
 import hashlib
+import struct
 
+import pyarrow as pa
 import pytest
-
 from conftest import API, CSV_FIXTURES, SAV_ROWS
+
 from rdwhist.checks import CheckError, check
 from rdwhist.columns import canonical
-from rdwhist.content import content_sha256, query_batches, write_csv
+from rdwhist.content import column_hash, content_hash, query_batches, write_csv
 from rdwhist.derived import detect
 from rdwhist.readers import _parse, sav_cell, stage, staged_rel
 
@@ -133,12 +135,19 @@ def test_derived_rules(con, fixtures, tmp_path):
     assert detect(con, staged_rel(con, s), cols, s.rows)["vervaldatum_apk_dt"]["format"] == "%Y %b %d %I:%M:%S %p"
 
 
-def test_content_sha256(con, fixtures, tmp_path):
+def test_content_hash(con, fixtures, tmp_path):
     s = stage(fixtures / "truncated.csv", tmp_path / "work", con)
-    h, n = content_sha256(query_batches(con, sorted_query(con, s)), s.header)
-    rows = [s.header] + [[v if v is not None else "\x00" for v in r] for r in cells(con, s)]
-    expect = hashlib.sha256("".join("\x1f".join(r) + "\x1e" for r in rows).encode()).hexdigest()
-    assert (h, n) == (expect, 3)
+    rows = cells(con, s)
+    t = pa.table({c: pa.array([r[i] for r in rows], pa.string()) for i, c in enumerate(s.cols)})
+    got = content_hash(s.header, [column_hash(t.column(c)) for c in s.cols])
+
+    def col(values):  # the definition, in plain Python
+        lengths = b"".join(struct.pack("<q", -1 if v is None else len(v.encode())) for v in values)
+        data = b"".join(v.encode() for v in values if v is not None)
+        return hashlib.sha256(hashlib.sha256(lengths).digest() + hashlib.sha256(data).digest()).digest()
+    want = hashlib.sha256(("\x1f".join(s.header) + "\x1e").encode()
+                          + b"".join(col([r[i] for r in rows]) for i in range(len(s.header)))).hexdigest()
+    assert got == want and len(rows) == 3
 
 
 def test_gzip(con, fixtures, tmp_path):
@@ -172,6 +181,7 @@ def test_jsonl(con, fixtures, tmp_path):
 
 def test_7z(con, fixtures, tmp_path):
     import subprocess
+
     from rdwhist.readers import seven_zip
     try:
         exe = seven_zip()

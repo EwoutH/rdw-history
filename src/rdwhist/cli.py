@@ -12,7 +12,8 @@ from .store import Store
 def main(argv: list[str] | None = None) -> None:
     ap = argparse.ArgumentParser(prog="rdwhist", description=__doc__)
     ap.add_argument("--store", type=Path, default=Path("store"), help="store folder (default: store)")
-    ap.add_argument("--memory-limit", help="DuckDB memory limit, e.g. 12GB")
+    ap.add_argument("--memory-limit", help="DuckDB memory limit for reading files, e.g. 8GB")
+    ap.add_argument("--threads", type=int, help="columns processed at once (default: up to 8)")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
     a = sub.add_parser("add", help="add a source file")
@@ -36,7 +37,8 @@ def main(argv: list[str] | None = None) -> None:
     sub.add_parser("sources", help="print the source log")
 
     args = ap.parse_args(argv)
-    st = Store(args.store, sample=getattr(args, "sample", None), memory_limit=args.memory_limit)
+    st = Store(args.store, sample=getattr(args, "sample", None), memory_limit=args.memory_limit,
+               threads=args.threads)
     if args.cmd == "add":
         line = st.add(args.file, args.dataset, tag=args.tag, scope=args.scope, download_date=args.download_date,
                       snapshot_date=args.snapshot_date, api_rows=args.api_rows, notes=args.note)
