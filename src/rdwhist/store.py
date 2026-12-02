@@ -51,6 +51,7 @@ from .readers import Staged, stage, staged_rel
 FORMAT = 2
 IN = "@in"  # the membership pseudo-column
 EVENT_ROW_GROUP = 1_000_000
+LATEST_BATCH = 500_000  # rows per row group of latest
 EVENT_SCHEMA = pa.schema([("col", pa.string()), ("key", pa.uint64()), ("v", pa.string())])
 S = pa.large_string()
 
@@ -278,6 +279,10 @@ class _Sorted:
         """Canonical column c, in key order."""
         return _strings(pq.read_table(self.path, columns=[self.cmap[c]]).column(0)).take(self.rows)
 
+    def in_content_order(self, v: pa.Array) -> pa.Array:
+        """A column in key order, put in content order."""
+        return v if self.content is None else v.take(pa.array(self.content))
+
 
 def content_order(ds: str, keys: np.ndarray, fuels: dict[str | None, int]) -> np.ndarray | None:
     """Permutation from key order to content order: (kenteken, omschrijving nulls first, occurrence).
@@ -331,9 +336,9 @@ class _EventWriter:
 class _Stream:
     """One column of a parquet file, read in exact slices; nulls after its end (or with no file)."""
 
-    def __init__(self, path: Path | None, column: str):
+    def __init__(self, path: Path | None, column: str, batch: int = BATCH):
         self.pf = pq.ParquetFile(path) if path else None
-        self.it = self.pf.iter_batches(batch_size=BATCH, columns=[column]) if path else None
+        self.it = self.pf.iter_batches(batch_size=batch, columns=[column]) if path else None
         self.type = self.pf.schema_arrow.field(column).type if path else pa.string()
         self.chunks: list[pa.Array] = []
         self.have = 0
@@ -362,13 +367,13 @@ class _Stream:
             self.pf = None
 
 
-def _lockstep(streams: list[tuple[str, _Stream]], n: int) -> Iterator[pa.RecordBatch]:
+def _lockstep(streams: list[tuple[str, _Stream]], n: int, batch: int = BATCH) -> Iterator[pa.RecordBatch]:
     """Record batches of `n` rows in total, one column from each stream."""
     names = [name for name, _ in streams]
     done = 0
     try:
         while done < n:
-            k = min(BATCH, n - done)
+            k = min(batch, n - done)
             yield pa.RecordBatch.from_arrays([s.take(k) for _, s in streams], names=names)
             done += k
     finally:
@@ -631,13 +636,14 @@ class Store:
             if len(fuels) != n_fuels:
                 self._write_fuels(fuels)
             with phase("encode"):
-                touched = self._encode(line, src)
-            with phase("decode_check"):
-                for t in [sid] + touched:
-                    got = self.content_hash(t)
-                    want = self.source(t)["content_hash"]
-                    if got != want:
-                        raise StoreError(f"{t}: decoded content {got[:12]} != source content {want[:12]}")
+                touched, checked = self._encode(line, src)
+            if not checked:  # a middle insert: decode it and every source it changed from all events
+                with phase("decode_check"):
+                    for t in [sid] + touched:
+                        got = self.content_hash(t)
+                        want = self.source(t)["content_hash"]
+                        if got != want:
+                            raise StoreError(f"{t}: decoded content {got[:12]} != source content {want[:12]}")
         return line
 
     def _snapshot_date(self, ds: str, rel: str, cmap: dict, download_date: str | None) -> str:
@@ -651,9 +657,10 @@ class Store:
                                  "brandstof_omschrijving": pa.array([v for _, v in items], pa.string())}), tmp)
         self._replace(tmp, self._fuels_file)
 
-    def _encode(self, line: dict, src: _Sorted) -> list[str]:
+    def _encode(self, line: dict, src: _Sorted) -> tuple[list[str], bool]:
         """Write the events, exceptions and latest for a new source; fix the events of later sources
-        after a middle insert. Returns the ids of other sources whose events changed."""
+        after a middle insert. Returns the ids of other sources whose events changed, and whether the
+        source was checked to decode to its content (always for the newest source)."""
         ds, sid = line["dataset"], line["id"]
         olds = self.sources(ds)
         o = (line["snapshot_date"], sid)
@@ -683,18 +690,10 @@ class Store:
                 np.save(f, m)
                 later.append(f)
 
-            # the content hash of the source, from the file
-            def hash_col(c):
-                v = src.column(c)
-                if src.content is not None:
-                    v = v.take(pa.array(src.content))
-                return column_hash(v)
-            with phase("source_hash"):
-                line["content_hash"] = content_hash(header, self._map(hash_col, cols))
-
-            # events, exceptions, latest, fix-ups: one column at a time
+            # events, exceptions, fix-ups and the column hash: one column at a time
             def one(c):
                 fixes: list[int] = []
+                h = None
                 if c == IN:
                     ek, evals = _membership_events(members_prev, K)
                     pq.write_table(pa.table({"key": pa.array(ek, pa.uint64()), "v": evals}), d / f"ev_{c}.parquet")
@@ -704,8 +703,11 @@ class Store:
                                                  "op": pa.array(["set"] * len(fk), pa.string())}),
                                        d / f"fix_0_{c}.parquet")
                         fixes.append(0)
-                    return c, len(ek), fixes
+                    return c, len(ek), fixes, h
                 v = src.column(c)
+                h = column_hash(src.in_content_order(v))
+                if c in keys:
+                    return c, 0, fixes, h
                 if c in rules:
                     rule = rules[c]
                     base = src.column(rule["from"]) if "from" in rule else None
@@ -713,7 +715,7 @@ class Store:
                     mask = _distinct(v, gen)
                     pq.write_table(pa.table({"key": pa.array(K[mask], pa.uint64()), "v": v.filter(pa.array(mask))}),
                                    d / f"exc_{c}.parquet")
-                    return c, int(mask.sum()), fixes
+                    return c, int(mask.sum()), fixes, h
                 # an observed column: the state just before this source, aligned to its keys
                 if not after:
                     prev = (_align(latest_keys, _strings(pq.read_table(lp, columns=[c]).column(0)), K)
@@ -725,9 +727,7 @@ class Store:
                 pk, pn = K[mask], v.filter(pa.array(mask))
                 pq.write_table(pa.table({"key": pa.array(pk, pa.uint64()), "v": pn}), d / f"ev_{c}.parquet")
                 n_ev = len(pk)
-                if not after:  # the newest source: its own values are the latest
-                    pq.write_table(pa.table({"key": pa.array(K, pa.uint64()), "v": v}), d / f"upd_{c}.parquet")
-                else:
+                if after:
                     po = prev.filter(pa.array(mask))
                     for j, s in enumerate(after):
                         if not len(pk):
@@ -755,12 +755,14 @@ class Store:
                         pk, pn, po = pk[~hit], pn.filter(keep_), po.filter(keep_)
                     # changes no later source observes are the latest values
                     pq.write_table(pa.table({"key": pa.array(pk, pa.uint64()), "v": pn}), d / f"upd_{c}.parquet")
-                return c, n_ev, fixes
+                return c, n_ev, fixes, h
 
             with phase("columns"):
-                res = self._map(one, observed + [c for c in cols if c in rules] + [IN])
-            n_events = sum(n for c, n, _ in res if c in observed)
-            n_exc = sum(n for c, n, _ in res if c in rules)
+                res = self._map(one, cols + [IN])
+            n_events = sum(n for c, n, _, _ in res if c in observed)
+            n_exc = sum(n for c, n, _, _ in res if c in rules)
+            hashes = {c: h for c, _, _, h in res}
+            line["content_hash"] = content_hash(header, [hashes[c] for c in cols])
 
             with phase("write_events"):
                 tmp = d / "events.parquet"
@@ -780,7 +782,7 @@ class Store:
                     self._replace(tmp, self._exceptions(ds, sid))
                 line["events"], line["exceptions"] = n_events, n_exc
 
-            touched = sorted({j for _, _, fx in res for j in fx})
+            touched = sorted({j for _, _, fx, _ in res for j in fx})
             log = self.log() + [line]
             with phase("fix_later"):
                 for j in touched:
@@ -789,9 +791,13 @@ class Store:
                         if s["id"] == after[j]["id"]:
                             s["events"] = n
             self._write_log(log)
-            with phase("latest"):
-                self._write_latest(ds, new_latest_keys, latest_keys, set(observed), d)
-        return [after[j]["id"] for j in touched]
+            if after:
+                with phase("latest"):
+                    self._write_latest(ds, new_latest_keys, latest_keys, set(observed), d)
+            else:
+                with phase("latest_and_check"):
+                    self._latest_and_check(line, src, hashes, members_prev, latest_keys, new_latest_keys, d)
+        return [after[j]["id"] for j in touched], not after
 
     def _apply_fixes(self, ds: str, s: dict, d: Path, j: int) -> int:
         """Rewrite the events of a later source with the fix-ups in scratch files fix_<j>_<col>."""
@@ -868,6 +874,98 @@ class Store:
         alive = (in_f | (first > f)) if f is not None else first >= 0
         last_seen = pa.array([dt.date.fromisoformat(x) for x in dates], pa.date32()).take(
             pa.array(np.maximum(last, 0), mask=last < 0))
+        self._assemble_latest(ds, keys, cols, files, last_seen, pa.array(alive), d)
+
+    def _latest_and_check(self, line: dict, src: _Sorted, hashes: dict[str, bytes], members_prev: np.ndarray,
+                          old_keys: np.ndarray, keys: np.ndarray, d: Path) -> None:
+        """For a new newest source: decode it from the old latest (the state just before it) plus the
+        events and exceptions just written, check every column against the file, and write the new
+        latest from the same arrays. last_seen and alive follow from the old ones."""
+        ds, sid, rules = line["dataset"], line["id"], line["derived"]
+        K = src.keys
+        lp = self._latest(ds)
+        have = set(pq.read_schema(lp).names) if lp.exists() else set()
+        allcols = set()
+        for s in self.sources(ds):
+            allcols |= {x["col"] for x in s["columns"] if self._observes(s, x["col"])}
+        cols = column_order(ds, allcols)
+        cols_src = [x["col"] for x in line["columns"]]
+        observed = {c for c in cols_src if self._observes(line, c)}
+        bases = {r["from"] for r in rules.values() if "from" in r}
+        at = np.searchsorted(keys, K)
+        in_src = np.zeros(len(keys), bool)
+        in_src[at] = True
+        in_src_a = pa.array(in_src)
+
+        def check(c, v):
+            if column_hash(src.in_content_order(v)) != hashes[c]:
+                raise StoreError(f"{sid}: column {c} does not decode to the source")
+
+        def one(c):
+            old = _align(old_keys, _strings(pq.read_table(lp, columns=[c]).column(0)), keys) if c in have \
+                else pa.nulls(len(keys), S)
+            if c in observed:
+                dec = old.take(pa.array(at))
+                ek, ev = self._col_events(ds, sid, c)
+                if len(ek):
+                    mask = np.zeros(len(K), bool)
+                    mask[np.searchsorted(K, ek)] = True
+                    dec = pc.replace_with_mask(dec, pa.array(mask), ev)
+                check(c, dec)
+                if c in bases:
+                    _write_column(dec, d / f"dec_{c}.parquet")
+                old = pc.replace_with_mask(old, in_src_a, dec)
+            return _write_column(old, d / f"latest_{c}.parquet")
+        files = dict(zip(cols, self._map(one, cols)))
+
+        def other(c):  # key and derived columns
+            if c in rules:
+                f = d / f"dec_{rules[c].get('from')}.parquet"
+                base = _strings(pq.read_table(f).column(0)) if f.exists() else None
+                check(c, self._derived(ds, sid, c, rules[c], base, K))
+            else:
+                check(c, self._key_column(ds, c, K))
+        self._map(other, [c for c in cols_src if c not in observed])
+        ek, ev = self._col_events(ds, sid, IN)
+        came = np.asarray(ev.is_valid())
+        members = np.union1d(np.setdiff1d(members_prev, ek[~came], assume_unique=True), ek[came])
+        if not np.array_equal(members, K):
+            raise StoreError(f"{sid}: membership does not decode to the source's keys")
+
+        date = pa.array([dt.date.fromisoformat(line["snapshot_date"])], pa.date32())
+        if lp.exists():
+            t = pq.read_table(lp, columns=["last_seen", "alive"])
+            last_seen = _align(old_keys, t.column("last_seen").combine_chunks(), keys)
+            alive = _align(old_keys, t.column("alive").combine_chunks(), keys)
+        else:
+            last_seen, alive = pa.nulls(len(keys), pa.date32()), pa.nulls(len(keys), pa.bool_())
+        last_seen = pc.replace_with_mask(last_seen, in_src_a, date.take(pa.array(np.zeros(len(K), np.int64))))
+        # alive: in the newest full source, or first seen after it
+        alive = in_src_a if line["scope"] == "full" else pc.fill_null(alive, True)
+        self._assemble_latest(ds, keys, cols, files, last_seen, alive, d)
+
+    def _key_column(self, ds: str, c: str, K: np.ndarray) -> pa.Array:
+        if c == "kenteken":
+            return kentekens(K >> np.uint64(KENTEKEN_SHIFT) if ds == "brandstof" else K)
+        if c == "brandstof_omschrijving":
+            return _omschrijving(K, self.fuels())
+        raise ValueError(c)
+
+    def _derived(self, ds: str, sid: str, c: str, rule: dict, base: pa.Array | None, K: np.ndarray) -> pa.Array:
+        """A derived column of source sid: its rule on the base column, then the exceptions."""
+        v = _rule(rule, base, len(K))
+        ep = self._exceptions(ds, sid)
+        if ep.exists():
+            t = pq.read_table(ep, columns=["key", "v"], filters=[("col", "=", c)])
+            if t.num_rows:
+                mask = np.zeros(len(K), bool)
+                mask[np.searchsorted(K, t.column("key").to_numpy())] = True
+                v = pc.replace_with_mask(v, pa.array(mask), _strings(t.column("v")))
+        return v
+
+    def _assemble_latest(self, ds: str, keys: np.ndarray, cols: list[str], files: dict[str, Path],
+                         last_seen: pa.Array, alive: pa.Array, d: Path) -> None:
+        """Write latest from its key columns, one scratch file per column, last_seen and alive."""
         meta = d / "latest_meta.parquet"
         kcols = {"key": pa.array(keys, pa.uint64())}
         if ds == "brandstof":
@@ -876,25 +974,18 @@ class Store:
             kcols["occurrence"] = pa.array((keys & np.uint64(0xFF)).astype(np.uint8))
         else:
             kcols["kenteken"] = kentekens(keys)
-        pq.write_table(pa.table(kcols | {"last_seen": last_seen, "alive": pa.array(alive)}), meta,
-                       row_group_size=BATCH)
-        streams = [(k, _Stream(meta, k)) for k in kcols]
-        streams += [(c, _Stream(files[c], "v")) for c in cols]
-        streams += [("last_seen", _Stream(meta, "last_seen")), ("alive", _Stream(meta, "alive"))]
+        pq.write_table(pa.table(kcols | {"last_seen": last_seen, "alive": alive}), meta, row_group_size=LATEST_BATCH)
+        streams = [(k, _Stream(meta, k, LATEST_BATCH)) for k in kcols]
+        streams += [(c, _Stream(files[c], "v", LATEST_BATCH)) for c in cols]
+        streams += [("last_seen", _Stream(meta, "last_seen", LATEST_BATCH)), ("alive", _Stream(meta, "alive", LATEST_BATCH))]
+        schema = pa.schema([(k, pa.string() if a.type == S else a.type) for k, a in kcols.items()]
+                           + [(c, pa.string()) for c in cols] + [("last_seen", pa.date32()), ("alive", pa.bool_())])
         tmp = d / "latest.parquet"
-        writer = None
-        for b in _lockstep(streams, len(keys)):
-            b = pa.RecordBatch.from_arrays([a.cast(pa.string()) if a.type == S else a for a in b.columns],
-                                           names=b.schema.names)
-            if writer is None:
-                writer = pq.ParquetWriter(tmp, b.schema, compression="zstd")
-            writer.write_batch(b, row_group_size=EVENT_ROW_GROUP)
-        if writer is None:
-            schema = pa.schema([(k, a.type if a.type != S else pa.string()) for k, a in kcols.items()]
-                               + [(c, pa.string()) for c in cols] + [("last_seen", pa.date32()), ("alive", pa.bool_())])
-            writer = pq.ParquetWriter(tmp, schema, compression="zstd")
-        writer.close()
-        self._replace(tmp, lp)
+        with pq.ParquetWriter(tmp, schema, compression="zstd") as writer:
+            for b in _lockstep(streams, len(keys), LATEST_BATCH):
+                writer.write_batch(pa.RecordBatch.from_arrays(
+                    [a.cast(f.type) for a, f in zip(b.columns, schema)], schema=schema))
+        self._replace(tmp, self._latest(ds))
 
     # --- decode -----------------------------------------------------------------------------------
 
@@ -910,27 +1001,16 @@ class Store:
         order = content_order(ds, K, self.fuels())
         perm = pa.array(order) if order is not None else None
         rules = s["derived"]
-        ep = self._exceptions(ds, sid)
         cols = [x["col"] for x in s["columns"]]
 
         def one(ic):
             i, c = ic
-            if c == "kenteken":
-                v = kentekens(K >> np.uint64(KENTEKEN_SHIFT) if ds == "brandstof" else K)
-            elif c == "brandstof_omschrijving":
-                v = _omschrijving(K, self.fuels())
+            if c in ("kenteken", "brandstof_omschrijving"):
+                v = self._key_column(ds, c, K)
             elif c in rules:
                 rule = rules[c]
                 base = _align(*self._state(ds, rule["from"], upto), K) if "from" in rule else None
-                v = _rule(rule, base, len(K))
-                if ep.exists():
-                    t = pq.read_table(ep, columns=["key", "v"], filters=[("col", "=", c)])
-                    if t.num_rows:
-                        xk = t.column("key").to_numpy()
-                        at = np.searchsorted(K, xk)
-                        mask = np.zeros(len(K), bool)
-                        mask[at] = True
-                        v = pc.replace_with_mask(v, pa.array(mask), _strings(t.column("v")))
+                v = self._derived(ds, sid, c, rule, base, K)
             else:
                 v = _align(*self._state(ds, c, upto), K)
             if perm is not None:
@@ -971,8 +1051,7 @@ class Store:
         src = _Sorted(self.con, st, ds, cmap, self.fuels(), None)
 
         def hash_col(c):
-            v = src.column(c)
-            return column_hash(v.take(pa.array(src.content)) if src.content is not None else v)
+            return column_hash(src.in_content_order(src.column(c)))
         got = content_hash([x["header"] for x in s["columns"]], self._map(hash_col, [x["col"] for x in s["columns"]]))
         res = {"id": sid, "content_ok": got == s["content_hash"], "file_identical": st.sha256 == s["sha256"],
                "bytes": st.bytes}

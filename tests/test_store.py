@@ -222,11 +222,12 @@ def test_rejected_source_leaves_store_unchanged(tmp_path, fixtures):
     with pytest.raises(StoreError, match="already"):
         st.add(sources[0]["path"], "voertuigen", tag="again", snapshot_date="2030-01-01")
     # a failure in the middle of encoding rolls back
-    orig = st._write_latest
-    st._write_latest = lambda *a: (_ for _ in ()).throw(RuntimeError("boom"))
-    with pytest.raises(RuntimeError):
-        st.add(fixtures / "bom_lf.csv", "voertuigen", snapshot_date="2018-01-01")
-    st._write_latest = orig
+    orig = st._assemble_latest
+    st._assemble_latest = lambda *a: (_ for _ in ()).throw(RuntimeError("boom"))
+    for date in ("2018-01-01", "2030-01-01"):  # a middle insert and the newest source
+        with pytest.raises(RuntimeError):
+            st.add(fixtures / "bom_lf.csv", "voertuigen", snapshot_date=date)
+    st._assemble_latest = orig
     assert {p: p.read_bytes() for p in st.files()} == before
 
 
@@ -334,3 +335,20 @@ def test_brandstof_keys_many_fuels(tmp_path):
     st.add(p, "brandstof", snapshot_date="2020-01-01")
     occ = pq.read_table(st._latest("brandstof"), columns=["occurrence"]).column(0)
     assert len(occ) == len(pairs) and set(occ.to_pylist()) == {1}
+
+
+def test_newest_check_catches_bad_events(tmp_path):
+    """The check of a newest source reads its events back: one lost event fails the add."""
+    sources = make_sources(tmp_path, "voertuigen", 3, 11)
+    st = build(tmp_path / "store", sources, [0, 1])
+    before = {p: p.read_bytes() for p in st.files()}
+    orig = st._col_events
+
+    def lossy(ds, sid, c):
+        k, v = orig(ds, sid, c)
+        return (k[1:], v.slice(1)) if sid == st.log()[-1]["id"] and c != "@in" and len(k) else (k, v)
+    st._col_events = lossy
+    with pytest.raises(StoreError, match="does not decode"):
+        st.add(sources[2]["path"], "voertuigen", tag="s2", scope=sources[2]["scope"],
+               snapshot_date=sources[2]["snapshot_date"])
+    assert {p: p.read_bytes() for p in st.files()} == before
