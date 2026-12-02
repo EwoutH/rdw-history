@@ -352,3 +352,15 @@ def test_newest_check_catches_bad_events(tmp_path):
         st.add(sources[2]["path"], "voertuigen", tag="s2", scope=sources[2]["scope"],
                snapshot_date=sources[2]["snapshot_date"])
     assert {p: p.read_bytes() for p in st.files()} == before
+
+
+def test_empty_source(tmp_path):
+    e = tmp_path / "e.csv"
+    e.write_text("Kenteken,Merk\n", "utf-8")
+    f = tmp_path / "f.csv"
+    f.write_text("Kenteken,Merk\n01AB23,KIA\n", "utf-8")
+    st = Store(tmp_path / "store")
+    st.add(e, "voertuigen", snapshot_date="2020-01-01")
+    st.add(f, "voertuigen", snapshot_date="2021-01-01")
+    for s in st.log():
+        assert st.verify(s["id"])["content_ok"], s["id"]

@@ -143,7 +143,7 @@ def _isin(a: np.ndarray, b: np.ndarray) -> np.ndarray:
 def _align(keys: np.ndarray, vals: pa.Array | None, target: np.ndarray) -> pa.Array:
     """Values of `keys` (sorted unique) at `target`; null where a target key has none."""
     if vals is None or not len(keys):
-        return pa.nulls(len(target), S)
+        return pa.nulls(len(target), S if vals is None else vals.type)
     i = np.minimum(np.searchsorted(keys, target), len(keys) - 1)
     return vals.take(pa.array(i, mask=keys[i] != target))
 
