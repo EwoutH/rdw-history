@@ -1,19 +1,36 @@
+---
+license: cc-by-4.0
+pretty_name: RDW vehicle register history
+language:
+- nl
+tags:
+- transport
+- vehicles
+- netherlands
+size_categories:
+- 10M<n<100M
+configs:
+- config_name: voertuigen_latest
+  data_files: voertuigen__latest.parquet
+- config_name: brandstof_latest
+  data_files: brandstof__latest.parquet
+---
+
 # rdw-history
 
 The history of the RDW open datasets [Gekentekende voertuigen](https://opendata.rdw.nl/d/m9d7-ebf2) and [Gekentekende voertuigen brandstof](https://opendata.rdw.nl/d/8ys7-d773) in one compact store. RDW publishes only the current state of these datasets. This store holds every past copy that could be found, from 2017 on, and will add a new snapshot every month. You can query it for the fleet on any date, or for the changes over any period. Every source file it was built from can be rebuilt from it, exactly.
 
-The store is 3.5 GB of parquet files, published as a [GitHub Release](https://github.com/EwoutH/rdw-history/releases). It is queried with [DuckDB](https://duckdb.org) through the macros in [rdw.sql](rdw.sql).
+The store is 3.5 GB of parquet files, published as the Hugging Face dataset [EwoutH/rdw-history](https://huggingface.co/datasets/EwoutH/rdw-history). It is queried with [DuckDB](https://duckdb.org) through the macros in `rdw.sql`, which comes with the data. The code that builds it is on GitHub: [EwoutH/rdw-history](https://github.com/EwoutH/rdw-history).
 
 ## Download
 
-Keep one copy of the store in a central folder and use it from any project. The `rdwhist` tool downloads the latest release into it, and on later runs only the files that changed:
+Keep one copy of the store in a central folder and use it from any project. The [Hugging Face CLI](https://huggingface.co/docs/huggingface_hub/guides/cli) downloads it, and on later runs only the files that changed:
 
 ```sh
-uv tool install git+https://github.com/EwoutH/rdw-history
-rdwhist --store ~/data/rdw-history sync
+hf download EwoutH/rdw-history --type dataset --local-dir ~/data/rdw-history
 ```
 
-Every downloaded file is checked against the release's `manifest.json` before it replaces a local one. Without the tool, download every file of the [latest release](https://github.com/EwoutH/rdw-history/releases/latest) into one folder, e.g. with `gh release download --repo EwoutH/rdw-history --dir store`. Each release holds the complete store, so you need only one.
+Every update is tagged `store-YYYY-MM-DD`, and every version stays available: add `--revision store-2026-12-02` to get that one.
 
 ## Query
 
@@ -36,6 +53,8 @@ con.execute(f"SET VARIABLE rdw_store = '{store.as_posix()}'")
 con.execute((store / "rdw.sql").read_text("utf-8"))
 con.sql("FROM rdw_coverage('voertuigen', '2023-12-31')").show()
 ```
+
+Without downloading the store, DuckDB can also read it from Hugging Face. Set `rdw_store` to `hf://datasets/EwoutH/rdw-history` (or `...rdw-history@store-2026-12-02` for a fixed version) and load `rdw.sql` from a download of that one file. A query for one vehicle then takes a few seconds; queries over the whole fleet read gigabytes, so for those a local copy is faster.
 
 The datasets are `'voertuigen'` (one row per kenteken) and `'brandstof'` (one row per kenteken and fuel). The macros:
 
@@ -118,18 +137,19 @@ On 31 December 2023, for example, the voertuigen fleet rests on the full export 
 | brandstof-2026-10-14 | full | 17,017,180 | 20 |
 | brandstof-2026-11-30 | full | 17,080,809 | 36 |
 
-The date in a source's name is its snapshot date: the date the data describes. Most files are bulk exports downloaded from RDW. The `notes` in [sources.jsonl](sources.jsonl) say where the others came from, and what is odd about a file. If you have a copy of either dataset from a date that is missing here, please open an issue.
+The date in a source's name is its snapshot date: the date the data describes. Most files are bulk exports downloaded from RDW. The `notes` in [sources.jsonl](sources.jsonl) say where the others came from, and what is odd about a file. If you have a copy of either dataset from a date that is missing here, please [open an issue](https://github.com/EwoutH/rdw-history/issues).
 
 ## Rebuild a source file
 
-The `rdwhist` tool (see [Download](#download)) also rebuilds any source file from the store:
+The `rdwhist` tool rebuilds any source file from the store:
 
 ```sh
+uv tool install git+https://github.com/EwoutH/rdw-history
 rdwhist --store ~/data/rdw-history rebuild voertuigen-2019-07-20
 ```
 
-A CSV source comes back with the same header, cells, separator, quoting and line endings as the original, with rows sorted by kenteken. The tool also adds new sources (`rdwhist add`); the monthly update uses it. How the store works is in [docs/design.md](docs/design.md).
+A CSV source comes back with the same header, cells, separator, quoting and line endings as the original, with rows sorted by kenteken. The tool also adds new sources (`rdwhist add`); the monthly update uses it. How the store works is in [docs/design.md](https://github.com/EwoutH/rdw-history/blob/main/docs/design.md).
 
 ## License and credits
 
-The code is MIT licensed (see [LICENSE](LICENSE)). The data is published by RDW as open data under CC0. The two sources of 12 September 2024 are from [Zenodo record 13765581](https://zenodo.org/records/13765581) by Matteo De Felice (CC BY 4.0). Two others are captures by the [Internet Archive](https://web.archive.org), and the voertuigen source of 28 September 2026 is from the Hugging Face dataset Flexan/All-Dutch-Vehicles-compressed.
+The code is MIT licensed (see [LICENSE](https://github.com/EwoutH/rdw-history/blob/main/LICENSE)). The data is published by RDW as open data under CC0. The two sources of 12 September 2024 are from [Zenodo record 13765581](https://zenodo.org/records/13765581) by Matteo De Felice (CC BY 4.0), so the store as a whole is CC BY 4.0: credit those as stated here. Two others are captures by the [Internet Archive](https://web.archive.org), and the voertuigen source of 28 September 2026 is from the Hugging Face dataset Flexan/All-Dutch-Vehicles-compressed.
