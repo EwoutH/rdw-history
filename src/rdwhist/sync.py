@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 import shutil
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -27,8 +28,11 @@ def release_assets(repo: str = REPO, tag: str | None = None) -> tuple[str, dict[
     """The tag of a release (default: the latest) and its assets, name -> download URL."""
     url = f"https://api.github.com/repos/{repo}/releases/" + (f"tags/{tag}" if tag else "latest")
     req = urllib.request.Request(url, headers={"Accept": "application/vnd.github+json", "User-Agent": "rdwhist"})
-    with urllib.request.urlopen(req) as r:
-        rel = json.load(r)
+    try:
+        with urllib.request.urlopen(req) as r:
+            rel = json.load(r)
+    except urllib.error.HTTPError as e:
+        raise SyncError(f"no release {tag or 'marked latest'} in {repo} ({e.code})") from None
     return rel["tag_name"], {a["name"]: a["browser_download_url"] for a in rel["assets"]}
 
 
